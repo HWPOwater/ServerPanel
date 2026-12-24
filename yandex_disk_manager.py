@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -320,28 +321,35 @@ def apply_folder_permission(
         )
 
 
+def _normalize_folder_path(path: Path | str) -> str:
+    """Return clean absolute Windows path (e.g. C:\\Yandex.Disk\\Pro100) without trailing slash."""
+    return os.path.normpath(os.path.abspath(str(path)))
+
+
 def _collect_desired_shortcuts(
     folders: list[FolderNode],
     perms: dict[str, str],
 ) -> dict[str, tuple[str, str]]:
     """
-    Build mapping: lnk_filename -> (target_path_str, description)
-    for all folders where user has read or full access.
+    Build mapping: lnk_filename -> (normalized_target_path, description)
+    for all existing folders where user has read or full access.
     Level-2 subfolders get their own shortcut when their permission differs from their Level-1 parent
     (e.g., parent is 'none' or 'read' while subfolder is 'full', or vice versa).
     """
     desired: dict[str, tuple[str, str]] = {}
     for l1 in folders:
         l1_perm = perms.get(l1.key, PERM_NONE)
-        if l1_perm in (PERM_READ, PERM_FULL):
+        l1_target = _normalize_folder_path(l1.path)
+        if l1_perm in (PERM_READ, PERM_FULL) and Path(l1_target).is_dir():
             fname = l1.shortcut_filename_for(l1_perm)
-            desired[fname] = (str(l1.path), f"Яндекс Диск — {l1.name}")
+            desired[fname] = (l1_target, f"Яндекс Диск — {l1.name}")
 
         for l2 in l1.children:
             l2_perm = perms.get(l2.key, PERM_NONE)
-            if l2_perm in (PERM_READ, PERM_FULL) and l2_perm != l1_perm:
+            l2_target = _normalize_folder_path(l2.path)
+            if l2_perm in (PERM_READ, PERM_FULL) and l2_perm != l1_perm and Path(l2_target).is_dir():
                 fname = l2.shortcut_filename_for(l2_perm)
-                desired[fname] = (str(l2.path), f"Яндекс Диск — {l1.name} / {l2.name}")
+                desired[fname] = (l2_target, f"Яндекс Диск — {l1.name} / {l2.name}")
 
     return desired
 
@@ -362,32 +370,86 @@ def _cleanup_legacy_desktop_shortcuts(desktop_dir: Path) -> int:
     return removed
 
 
-def _create_shortcuts_batch(shortcuts_dir: Path, items: dict[str, tuple[str, str]]) -> None:
-    """Create/update multiple .lnk files inside shortcuts_dir in a single PowerShell call."""
+FOLDER_ICON_LOCATION = r"%SystemRoot%\System32\shell32.dll,3"
+
+
+def _create_shortcuts_batch(
+    shortcuts_dir: Path,
+    items: dict[str, tuple[str, str]],
+) -> list[tuple[str, str, bool]]:
+    """
+    Freshly create .lnk files inside shortcuts_dir via WScript.Shell (PowerShell UTF-16LE Base64)
+    with explicit TargetPath, WorkingDirectory, and standard Windows folder IconLocation.
+    Reads back every created .lnk to verify TargetPath and returns list of (filename, target, ok).
+    """
     if not items:
-        return
-    payload = [
-        {
-            "lnk": str(shortcuts_dir / fname),
-            "target": target_path,
-            "desc": desc,
-        }
-        for fname, (target_path, desc) in items.items()
-    ]
+        return []
+
+    payload = []
+    for fname, (target_path, desc) in items.items():
+        norm_target = _normalize_folder_path(target_path)
+        if not Path(norm_target).is_dir():
+            continue
+        lnk_path = _normalize_folder_path(shortcuts_dir / fname)
+        payload.append(
+            {
+                "name": fname,
+                "lnk": lnk_path,
+                "target": norm_target,
+                "desc": desc,
+            }
+        )
+
+    if not payload:
+        return []
+
     payload_json = json.dumps(payload, ensure_ascii=False)
     ps_script = f"""
 $items = ConvertFrom-Json -InputObject {_ps_quote(payload_json)}
 if ($items -is [pscustomobject]) {{ $items = @($items) }}
 $ws = New-Object -ComObject WScript.Shell
+$verified = @()
 foreach ($it in $items) {{
+    if (Test-Path -LiteralPath $it.lnk) {{
+        Remove-Item -LiteralPath $it.lnk -Force -ErrorAction SilentlyContinue
+    }}
     $sc = $ws.CreateShortcut($it.lnk)
-    $sc.TargetPath = $it.target
-    $sc.WorkingDirectory = $it.target
-    $sc.Description = $it.desc
+    $sc.TargetPath = [string]$it.target
+    $sc.WorkingDirectory = [string]$it.target
+    $sc.IconLocation = {_ps_quote(FOLDER_ICON_LOCATION)}
+    $sc.Description = [string]$it.desc
     $sc.Save()
+
+    # Read back saved .lnk to confirm TargetPath is valid
+    $check = $ws.CreateShortcut($it.lnk)
+    $ok = ([string]$check.TargetPath -eq [string]$it.target) -and (Test-Path -LiteralPath $check.TargetPath)
+    $verified += [PSCustomObject]@{{
+        name   = [string]$it.name
+        target = [string]$check.TargetPath
+        ok     = [bool]$ok
+    }}
 }}
+$verified | ConvertTo-Json -Compress
 """
-    _run_powershell(ps_script, timeout=25.0)
+    raw = _run_powershell(ps_script, timeout=30.0)
+    results: list[tuple[str, str, bool]] = []
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed = [parsed]
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    results.append(
+                        (
+                            str(entry.get("name") or ""),
+                            str(entry.get("target") or ""),
+                            bool(entry.get("ok", False)),
+                        )
+                    )
+        except json.JSONDecodeError:
+            pass
+    return results
 
 
 def sync_user_shortcuts_folder(
@@ -443,13 +505,14 @@ def sync_user_shortcuts_folder(
             except Exception:
                 pass
 
-    # Create/refresh all desired shortcuts
-    _create_shortcuts_batch(shortcuts_dir, desired)
+    # Freshly create/refresh all desired shortcuts and verify TargetPath readback
+    verified = _create_shortcuts_batch(shortcuts_dir, desired)
 
     # Ensure folder & shortcuts inherit Desktop ACL and are readable/executable by the employee
+    acl_warn = ""
     if desktop_root_override is None:
         try:
-            _run_hidden(
+            acl_res = _run_hidden(
                 [
                     "icacls",
                     str(shortcuts_dir),
@@ -461,14 +524,27 @@ def sync_user_shortcuts_folder(
                 ],
                 timeout=15.0,
             )
-        except Exception:
-            pass
+            if acl_res.returncode != 0:
+                acl_warn = f" (предупреждение прав: {(acl_res.stderr or acl_res.stdout or '').strip()})"
+        except Exception as exc:
+            acl_warn = f" (предупреждение прав: {exc})"
 
-    summary = f"Папка ярлыков синхронизирована (ярлыков: {len(desired)}"
+    ok_items = [(n, t) for n, t, ok in verified if ok]
+    bad_items = [(n, t) for n, t, ok in verified if not ok]
+
+    summary = f"Папка ярлыков синхронизирована (ярлыков: {len(ok_items)}"
     if removed_stale > 0:
         summary += f", удалено устаревших: {removed_stale}"
-    summary += ")"
+    if bad_items:
+        summary += f", ошибок проверки: {len(bad_items)}"
+    summary += ")" + acl_warn
     logs.append(summary)
+
+    # Diagnostic examples: <ShortcutName> -> <TargetPath>
+    for fname, target in ok_items[:3]:
+        logs.append(f"   {fname} → {target}")
+    for fname, target in bad_items[:2]:
+        logs.append(f"   ⚠ Ошибка проверки: {fname} → {target or '(пусто)'}")
     return logs
 
 
