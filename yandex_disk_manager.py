@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -49,12 +48,12 @@ class FolderNode:
     def key(self) -> str:
         return str(self.path)
 
-    def shortcut_filename_for(self, level: str) -> str:
-        """Build clean .lnk filename based on folder depth and permission level."""
+    def junction_name_for(self, level: str) -> str:
+        """Build clean NTFS junction folder name based on depth and permission level."""
         base = f"{self.parent_name} — {self.name}" if (self.level == 2 and self.parent_name) else self.name
         if level == PERM_READ:
-            return f"{base} (только чтение).lnk"
-        return f"{base}.lnk"
+            return f"{base} (только чтение)"
+        return base
 
 
 def get_non_admin_employees() -> list[EmployeeInfo]:
@@ -220,7 +219,7 @@ def ensure_root_permissions(root_folder: str | Path) -> None:
     Enforce strict NTFS permissions on C:\\Yandex.Disk root:
       - SYSTEM (*S-1-5-18): (OI)(CI)F
       - Administrators (*S-1-5-32-544): (OI)(CI)F
-      - Users (*S-1-5-32-545): (X)  (Traverse only, no inheritance)
+      - Users (*S-1-5-32-545): (X,RA,REA)  (Traverse + ReadAttributes + ReadExtendedAttributes, no inheritance, no ListDirectory)
     """
     root_str = str(Path(root_folder))
     proc = _run_hidden(
@@ -233,7 +232,7 @@ def ensure_root_permissions(root_folder: str | Path) -> None:
             "/grant:r",
             f"{SID_ADMINS}:(OI)(CI)F",
             "/grant:r",
-            f"{SID_USERS}:(X)",
+            f"{SID_USERS}:(X,RA,REA)",
             "/Q",
         ],
         timeout=25.0,
@@ -326,30 +325,29 @@ def _normalize_folder_path(path: Path | str) -> str:
     return os.path.normpath(os.path.abspath(str(path)))
 
 
-def _collect_desired_shortcuts(
+def _collect_desired_junctions(
     folders: list[FolderNode],
     perms: dict[str, str],
-) -> dict[str, tuple[str, str]]:
+) -> dict[str, str]:
     """
-    Build mapping: lnk_filename -> (normalized_target_path, description)
+    Build mapping: junction_name -> normalized_target_path
     for all existing folders where user has read or full access.
-    Level-2 subfolders get their own shortcut when their permission differs from their Level-1 parent
-    (e.g., parent is 'none' or 'read' while subfolder is 'full', or vice versa).
+    Level-2 subfolders get their own junction when their permission differs from their Level-1 parent.
     """
-    desired: dict[str, tuple[str, str]] = {}
+    desired: dict[str, str] = {}
     for l1 in folders:
         l1_perm = perms.get(l1.key, PERM_NONE)
         l1_target = _normalize_folder_path(l1.path)
         if l1_perm in (PERM_READ, PERM_FULL) and Path(l1_target).is_dir():
-            fname = l1.shortcut_filename_for(l1_perm)
-            desired[fname] = (l1_target, f"Яндекс Диск — {l1.name}")
+            jname = l1.junction_name_for(l1_perm)
+            desired[jname] = l1_target
 
         for l2 in l1.children:
             l2_perm = perms.get(l2.key, PERM_NONE)
             l2_target = _normalize_folder_path(l2.path)
             if l2_perm in (PERM_READ, PERM_FULL) and l2_perm != l1_perm and Path(l2_target).is_dir():
-                fname = l2.shortcut_filename_for(l2_perm)
-                desired[fname] = (l2_target, f"Яндекс Диск — {l1.name} / {l2.name}")
+                jname = l2.junction_name_for(l2_perm)
+                desired[jname] = l2_target
 
     return desired
 
@@ -370,86 +368,82 @@ def _cleanup_legacy_desktop_shortcuts(desktop_dir: Path) -> int:
     return removed
 
 
-FOLDER_ICON_LOCATION = r"%SystemRoot%\System32\shell32.dll,3"
-
-
-def _create_shortcuts_batch(
-    shortcuts_dir: Path,
-    items: dict[str, tuple[str, str]],
-) -> list[tuple[str, str, bool]]:
+def _safe_remove_junction(link_path: Path) -> bool:
     """
-    Freshly create .lnk files inside shortcuts_dir via WScript.Shell (PowerShell UTF-16LE Base64)
-    with explicit TargetPath, WorkingDirectory, and standard Windows folder IconLocation.
-    Reads back every created .lnk to verify TargetPath and returns list of (filename, target, ok).
+    Remove ONLY the NTFS junction reparse point (NEVER recursive, NEVER touches target files!).
+    Uses os.rmdir() with `cmd /c rmdir` fallback.
     """
-    if not items:
-        return []
+    path_str = _normalize_folder_path(link_path)
+    try:
+        os.rmdir(path_str)
+        return True
+    except OSError:
+        pass
 
-    payload = []
-    for fname, (target_path, desc) in items.items():
-        norm_target = _normalize_folder_path(target_path)
-        if not Path(norm_target).is_dir():
-            continue
-        lnk_path = _normalize_folder_path(shortcuts_dir / fname)
-        payload.append(
-            {
-                "name": fname,
-                "lnk": lnk_path,
-                "target": norm_target,
-                "desc": desc,
-            }
+    try:
+        res = _run_hidden(["cmd.exe", "/c", "rmdir", path_str], timeout=10.0)
+        return res.returncode == 0 and not link_path.exists()
+    except Exception:
+        return False
+
+
+def _read_junction_target(link_path: Path) -> str | None:
+    """Return normalized target path of an NTFS junction, or None if not a junction."""
+    try:
+        if not os.path.isjunction(str(link_path)):
+            return None
+        raw = os.readlink(str(link_path))
+        # Strip Win32 extended/NT prefix (\\?\ or \??\) if present
+        for prefix in ("\\\\?\\", "\\??\\"):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+        return _normalize_folder_path(raw)
+    except Exception:
+        return None
+
+
+def _create_junction(link_path: Path, target_path: str) -> None:
+    """Create an NTFS directory junction via `cmd /c mklink /J`."""
+    norm_link = _normalize_folder_path(link_path)
+    norm_target = _normalize_folder_path(target_path)
+    if not Path(norm_target).is_dir():
+        raise WindowsSystemError(f"Целевая папка не найдена: {norm_target}")
+
+    res = _run_hidden(
+        ["cmd.exe", "/c", "mklink", "/J", norm_link, norm_target],
+        timeout=15.0,
+    )
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or "").strip()
+        raise WindowsSystemError(
+            f"Не удалось создать ссылку «{link_path.name}» → {norm_target}: {msg}".strip()
         )
 
-    if not payload:
-        return []
 
-    payload_json = json.dumps(payload, ensure_ascii=False)
-    ps_script = f"""
-$items = ConvertFrom-Json -InputObject {_ps_quote(payload_json)}
-if ($items -is [pscustomobject]) {{ $items = @($items) }}
-$ws = New-Object -ComObject WScript.Shell
-$verified = @()
-foreach ($it in $items) {{
-    if (Test-Path -LiteralPath $it.lnk) {{
-        Remove-Item -LiteralPath $it.lnk -Force -ErrorAction SilentlyContinue
-    }}
-    $sc = $ws.CreateShortcut($it.lnk)
-    $sc.TargetPath = [string]$it.target
-    $sc.WorkingDirectory = [string]$it.target
-    $sc.IconLocation = {_ps_quote(FOLDER_ICON_LOCATION)}
-    $sc.Description = [string]$it.desc
-    $sc.Save()
+def _clear_and_remove_shortcuts_dir(shortcuts_dir: Path) -> bool:
+    """
+    Safely remove all junctions (via os.rmdir, NEVER recursive) and .lnk files inside shortcuts_dir,
+    then remove shortcuts_dir itself via os.rmdir().
+    """
+    if not shortcuts_dir.exists():
+        return False
 
-    # Read back saved .lnk to confirm TargetPath is valid
-    $check = $ws.CreateShortcut($it.lnk)
-    $ok = ([string]$check.TargetPath -eq [string]$it.target) -and (Test-Path -LiteralPath $check.TargetPath)
-    $verified += [PSCustomObject]@{{
-        name   = [string]$it.name
-        target = [string]$check.TargetPath
-        ok     = [bool]$ok
-    }}
-}}
-$verified | ConvertTo-Json -Compress
-"""
-    raw = _run_powershell(ps_script, timeout=30.0)
-    results: list[tuple[str, str, bool]] = []
-    if raw:
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                parsed = [parsed]
-            if isinstance(parsed, list):
-                for entry in parsed:
-                    results.append(
-                        (
-                            str(entry.get("name") or ""),
-                            str(entry.get("target") or ""),
-                            bool(entry.get("ok", False)),
-                        )
-                    )
-        except json.JSONDecodeError:
-            pass
-    return results
+    for child in list(shortcuts_dir.iterdir()):
+        if child.is_file() or child.is_symlink():
+            try:
+                child.unlink()
+            except Exception:
+                pass
+        elif os.path.isjunction(str(child)):
+            _safe_remove_junction(child)
+        elif child.is_dir():
+            # Only remove if empty; never recurse to avoid touching any real data
+            try:
+                os.rmdir(str(child))
+            except OSError:
+                pass
+
+    return _safe_remove_junction(shortcuts_dir)
 
 
 def sync_user_shortcuts_folder(
@@ -460,11 +454,13 @@ def sync_user_shortcuts_folder(
 ) -> list[str]:
     """
     Fully synchronize C:\\Users\\<username>\\Desktop\\Яндекс Диск — Персональный доступ
-    with the user's real NTFS permissions:
+    with the user's real NTFS permissions using NTFS Junctions (mklink /J):
       - Skips gracefully if Desktop does not exist (profile not created yet).
-      - Removes legacy '* (Яндекс Диск).lnk' files from Desktop root.
-      - Removes outdated/revoked .lnk files or the whole folder if no access remains.
-      - Creates/updates all valid .lnk shortcuts and ensures user can read/launch them.
+      - Removes legacy '* (Яндекс Диск).lnk' files from Desktop root and old .lnk inside folder.
+      - Removes outdated/revoked junctions strictly via os.rmdir (NEVER touches target files!).
+      - Creates/verifies junctions for accessible folders.
+      - Protects the container folder with non-inheriting RX for the employee so they cannot
+        rename/delete junctions, while target folders keep their real NTFS permissions.
     """
     desktop_dir = desktop_root_override or Path(f"C:\\Users\\{username}\\Desktop")
     if not desktop_dir.exists():
@@ -479,36 +475,65 @@ def sync_user_shortcuts_folder(
     if legacy_removed > 0:
         logs.append(f"Удалено старых ярлыков с рабочего стола: {legacy_removed}")
 
-    desired = _collect_desired_shortcuts(folders, perms)
+    desired = _collect_desired_junctions(folders, perms)
     shortcuts_dir = desktop_dir / SHORTCUTS_FOLDER_NAME
 
     if not desired:
         if shortcuts_dir.exists():
-            try:
-                shutil.rmtree(shortcuts_dir)
+            if _clear_and_remove_shortcuts_dir(shortcuts_dir):
                 logs.append(f"Доступных папок нет — папка «{SHORTCUTS_FOLDER_NAME}» удалена")
-            except Exception as exc:
-                logs.append(f"Не удалось удалить пустую папку ярлыков: {exc}")
+            else:
+                logs.append(f"Доступных папок нет — не удалось удалить папку «{SHORTCUTS_FOLDER_NAME}»")
         else:
-            logs.append("Доступных папок нет — ярлыки не требуются")
+            logs.append("Доступных папок нет — ссылки не требуются")
         return logs
 
     shortcuts_dir.mkdir(parents=True, exist_ok=True)
 
-    # Remove stale / revoked / renamed shortcuts inside the folder
+    # 1. Remove old .lnk files and stale/revoked junctions inside shortcuts_dir (NEVER recursive!)
     removed_stale = 0
-    for existing in list(shortcuts_dir.glob("*.lnk")):
-        if existing.name not in desired:
+    for child in list(shortcuts_dir.iterdir()):
+        if child.is_file() and child.suffix.lower() == ".lnk":
             try:
-                existing.unlink()
+                child.unlink()
                 removed_stale += 1
             except Exception:
                 pass
+        elif os.path.isjunction(str(child)):
+            existing_target = _read_junction_target(child)
+            expected_target = desired.get(child.name)
+            if expected_target is None or (
+                existing_target is not None
+                and existing_target.lower() != expected_target.lower()
+            ):
+                if _safe_remove_junction(child):
+                    removed_stale += 1
 
-    # Freshly create/refresh all desired shortcuts and verify TargetPath readback
-    verified = _create_shortcuts_batch(shortcuts_dir, desired)
+    # 2. Create missing junctions and verify targets
+    ok_items: list[tuple[str, str]] = []
+    errors: list[str] = []
 
-    # Ensure folder & shortcuts inherit Desktop ACL and are readable/executable by the employee
+    for jname, target_path in desired.items():
+        link_path = shortcuts_dir / jname
+        existing_target = _read_junction_target(link_path)
+        if existing_target and existing_target.lower() == target_path.lower():
+            ok_items.append((jname, existing_target))
+            continue
+
+        if link_path.exists() or os.path.isjunction(str(link_path)):
+            _safe_remove_junction(link_path)
+
+        try:
+            _create_junction(link_path, target_path)
+            verified_target = _read_junction_target(link_path)
+            if verified_target and Path(verified_target).is_dir():
+                ok_items.append((jname, verified_target))
+            else:
+                errors.append(f"{jname} → проверка ссылки не пройдена")
+        except Exception as exc:
+            errors.append(f"{jname}: {exc}")
+
+    # 3. Protect container folder: SYSTEM(F), Admins(F), Employee(RX — THIS FOLDER ONLY, no inheritance, no /T!)
     acl_warn = ""
     if desktop_root_override is None:
         try:
@@ -516,10 +541,13 @@ def sync_user_shortcuts_folder(
                 [
                     "icacls",
                     str(shortcuts_dir),
-                    "/inheritance:e",
-                    "/grant",
-                    f"{username}:(OI)(CI)RX",
-                    "/T",
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"{SID_SYSTEM}:(OI)(CI)F",
+                    "/grant:r",
+                    f"{SID_ADMINS}:(OI)(CI)F",
+                    "/grant:r",
+                    f"{username}:RX",
                     "/Q",
                 ],
                 timeout=15.0,
@@ -529,22 +557,18 @@ def sync_user_shortcuts_folder(
         except Exception as exc:
             acl_warn = f" (предупреждение прав: {exc})"
 
-    ok_items = [(n, t) for n, t, ok in verified if ok]
-    bad_items = [(n, t) for n, t, ok in verified if not ok]
-
-    summary = f"Папка ярлыков синхронизирована (ярлыков: {len(ok_items)}"
+    summary = f"Папка доступа синхронизирована (папок: {len(ok_items)}"
     if removed_stale > 0:
-        summary += f", удалено устаревших: {removed_stale}"
-    if bad_items:
-        summary += f", ошибок проверки: {len(bad_items)}"
+        summary += f", убрано устаревших: {removed_stale}"
+    if errors:
+        summary += f", ошибок: {len(errors)}"
     summary += ")" + acl_warn
     logs.append(summary)
 
-    # Diagnostic examples: <ShortcutName> -> <TargetPath>
-    for fname, target in ok_items[:3]:
-        logs.append(f"   {fname} → {target}")
-    for fname, target in bad_items[:2]:
-        logs.append(f"   ⚠ Ошибка проверки: {fname} → {target or '(пусто)'}")
+    for jname, target in ok_items[:3]:
+        logs.append(f"   {jname} → {target}")
+    for err_line in errors[:2]:
+        logs.append(f"   ⚠ {err_line}")
     return logs
 
 
@@ -594,7 +618,7 @@ def apply_user_permissions_batch(
     if on_progress:
         on_progress("Проверка и защита корневой папки Яндекс Диска...", 0.05)
     ensure_root_permissions(root_folder)
-    logs.append(f"✓ Корневая папка {root_folder}: SYSTEM(F), Admins(F), Users(Traverse X)")
+    logs.append(f"✓ Корневая папка {root_folder}: SYSTEM(F), Admins(F), Users(X,RA,REA)")
 
     level_labels = {
         PERM_NONE: "Нет доступа",

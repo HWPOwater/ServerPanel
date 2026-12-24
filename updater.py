@@ -155,26 +155,37 @@ def download_and_prepare_update(
     return staging_exe
 
 
+def _build_clean_env() -> dict[str, str]:
+    """Return process environment stripped of PyInstaller onefile internal variables (_PYI_*, _MEI*)."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("_PYI_", "_MEI"))
+    }
+
+
 def launch_updater_and_replace(staging_exe: Path) -> None:
     """
-    Spawn a silent .bat helper that waits for this process to exit,
-    replaces ServerPanel.exe with staging_exe, and relaunches ServerPanel.exe.
+    Spawn a detached, silent .bat helper with cleaned environment (no _PYI_* / _MEI* vars)
+    that waits for this process to exit, replaces ServerPanel.exe with staging_exe,
+    and relaunches the new ServerPanel.exe cleanly.
     """
     current_exe = Path(sys.executable).resolve()
     pid = os.getpid()
     bat_path = Path(tempfile.gettempdir()) / f"serverpanel_update_{pid}.bat"
 
-    # Use UTF-8 codepage so Cyrillic paths work cleanly
     bat_content = (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
+        'for /f "delims==" %%V in (\'set _PYI_ 2^>nul\') do set "%%V="\r\n'
+        'for /f "delims==" %%V in (\'set _MEI 2^>nul\') do set "%%V="\r\n'
         "timeout /t 2 /nobreak >nul\r\n"
         "set RETRIES=0\r\n"
         ":retry\r\n"
         f'move /Y "{staging_exe}" "{current_exe}" >nul 2>&1\r\n'
         "if %errorlevel% neq 0 (\r\n"
         "  set /a RETRIES+=1\r\n"
-        "  if %RETRIES% lss 8 (\r\n"
+        "  if %RETRIES% lss 10 (\r\n"
         "    timeout /t 1 /nobreak >nul\r\n"
         "    goto retry\r\n"
         "  )\r\n"
@@ -185,8 +196,10 @@ def launch_updater_and_replace(staging_exe: Path) -> None:
     )
     bat_path.write_text(bat_content, encoding="utf-8")
 
+    creation_flags = CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     subprocess.Popen(
         ["cmd.exe", "/c", str(bat_path)],
-        creationflags=CREATE_NO_WINDOW,
+        env=_build_clean_env(),
+        creationflags=creation_flags,
         close_fds=True,
     )
