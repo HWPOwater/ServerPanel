@@ -1,0 +1,14 @@
+# Python & PyInstaller artifacts
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+*.exe
+
+# Local runtime config, employee keys & private specs
+config.json
+Employees/
+Техническое_задание*.md
+.DS_Store
+Thumbs.db
