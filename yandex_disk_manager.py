@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -26,6 +27,9 @@ SID_SYSTEM = "*S-1-5-18"
 SID_ADMINS = "*S-1-5-32-544"
 SID_USERS = "*S-1-5-32-545"
 
+# Unified shortcut folder name on employee's Desktop
+SHORTCUTS_FOLDER_NAME = "Яндекс Диск — Персональный доступ"
+
 # Hidden/system folders inside Yandex.Disk to skip from UI
 IGNORED_FOLDER_PREFIXES = (".", "$")
 
@@ -44,11 +48,12 @@ class FolderNode:
     def key(self) -> str:
         return str(self.path)
 
-    @property
-    def shortcut_filename(self) -> str:
-        if self.level == 2 and self.parent_name:
-            return f"{self.parent_name} - {self.name} (Яндекс Диск).lnk"
-        return f"{self.name} (Яндекс Диск).lnk"
+    def shortcut_filename_for(self, level: str) -> str:
+        """Build clean .lnk filename based on folder depth and permission level."""
+        base = f"{self.parent_name} — {self.name}" if (self.level == 2 and self.parent_name) else self.name
+        if level == PERM_READ:
+            return f"{base} (только чтение).lnk"
+        return f"{base}.lnk"
 
 
 def get_non_admin_employees() -> list[EmployeeInfo]:
@@ -315,56 +320,200 @@ def apply_folder_permission(
         )
 
 
-def sync_desktop_shortcut(
-    username: str,
-    node: FolderNode,
-    level: str,
-) -> str | None:
+def _collect_desired_shortcuts(
+    folders: list[FolderNode],
+    perms: dict[str, str],
+) -> dict[str, tuple[str, str]]:
     """
-    Create or remove Desktop .lnk shortcut for `username` if their Desktop folder exists.
-    Returns short status string for logging, or None if skipped.
+    Build mapping: lnk_filename -> (target_path_str, description)
+    for all folders where user has read or full access.
+    Level-2 subfolders get their own shortcut when their permission differs from their Level-1 parent
+    (e.g., parent is 'none' or 'read' while subfolder is 'full', or vice versa).
     """
-    desktop_dir = Path(f"C:\\Users\\{username}\\Desktop")
-    if not desktop_dir.exists():
-        return f"Рабочий стол C:\\Users\\{username}\\Desktop не найден — ярлык пропущен"
+    desired: dict[str, tuple[str, str]] = {}
+    for l1 in folders:
+        l1_perm = perms.get(l1.key, PERM_NONE)
+        if l1_perm in (PERM_READ, PERM_FULL):
+            fname = l1.shortcut_filename_for(l1_perm)
+            desired[fname] = (str(l1.path), f"Яндекс Диск — {l1.name}")
 
-    lnk_path = desktop_dir / node.shortcut_filename
+        for l2 in l1.children:
+            l2_perm = perms.get(l2.key, PERM_NONE)
+            if l2_perm in (PERM_READ, PERM_FULL) and l2_perm != l1_perm:
+                fname = l2.shortcut_filename_for(l2_perm)
+                desired[fname] = (str(l2.path), f"Яндекс Диск — {l1.name} / {l2.name}")
 
-    if level in (PERM_READ, PERM_FULL):
-        ps_script = f"""
+    return desired
+
+
+def _cleanup_legacy_desktop_shortcuts(desktop_dir: Path) -> int:
+    """Remove legacy v1.1 single shortcuts '* (Яндекс Диск).lnk' from Desktop root."""
+    removed = 0
+    try:
+        for item in desktop_dir.glob("* (Яндекс Диск).lnk"):
+            if item.is_file():
+                try:
+                    item.unlink()
+                    removed += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return removed
+
+
+def _create_shortcuts_batch(shortcuts_dir: Path, items: dict[str, tuple[str, str]]) -> None:
+    """Create/update multiple .lnk files inside shortcuts_dir in a single PowerShell call."""
+    if not items:
+        return
+    payload = [
+        {
+            "lnk": str(shortcuts_dir / fname),
+            "target": target_path,
+            "desc": desc,
+        }
+        for fname, (target_path, desc) in items.items()
+    ]
+    payload_json = json.dumps(payload, ensure_ascii=False)
+    ps_script = f"""
+$items = ConvertFrom-Json -InputObject {_ps_quote(payload_json)}
+if ($items -is [pscustomobject]) {{ $items = @($items) }}
 $ws = New-Object -ComObject WScript.Shell
-$sc = $ws.CreateShortcut({_ps_quote(str(lnk_path))})
-$sc.TargetPath = {_ps_quote(str(node.path))}
-$sc.WorkingDirectory = {_ps_quote(str(node.path))}
-$sc.Description = {_ps_quote(f"Яндекс Диск — {node.name}")}
-$sc.Save()
+foreach ($it in $items) {{
+    $sc = $ws.CreateShortcut($it.lnk)
+    $sc.TargetPath = $it.target
+    $sc.WorkingDirectory = $it.target
+    $sc.Description = $it.desc
+    $sc.Save()
+}}
 """
-        _run_powershell(ps_script, timeout=15.0)
-        return f"Ярлык создан: {node.shortcut_filename}"
+    _run_powershell(ps_script, timeout=25.0)
 
-    # PERM_NONE -> remove shortcut if present
-    if lnk_path.exists():
+
+def sync_user_shortcuts_folder(
+    username: str,
+    folders: list[FolderNode],
+    perms: dict[str, str] | None = None,
+    desktop_root_override: Path | None = None,
+) -> list[str]:
+    """
+    Fully synchronize C:\\Users\\<username>\\Desktop\\Яндекс Диск — Персональный доступ
+    with the user's real NTFS permissions:
+      - Skips gracefully if Desktop does not exist (profile not created yet).
+      - Removes legacy '* (Яндекс Диск).lnk' files from Desktop root.
+      - Removes outdated/revoked .lnk files or the whole folder if no access remains.
+      - Creates/updates all valid .lnk shortcuts and ensures user can read/launch them.
+    """
+    desktop_dir = desktop_root_override or Path(f"C:\\Users\\{username}\\Desktop")
+    if not desktop_dir.exists():
+        return [f"Профиль {username} ещё не создан (пользователь не входил в систему)"]
+
+    if perms is None:
+        all_paths = [n.key for n in folders] + [c.key for n in folders for c in n.children]
+        perms = read_user_permissions(username, all_paths)
+
+    logs: list[str] = []
+    legacy_removed = _cleanup_legacy_desktop_shortcuts(desktop_dir)
+    if legacy_removed > 0:
+        logs.append(f"Удалено старых ярлыков с рабочего стола: {legacy_removed}")
+
+    desired = _collect_desired_shortcuts(folders, perms)
+    shortcuts_dir = desktop_dir / SHORTCUTS_FOLDER_NAME
+
+    if not desired:
+        if shortcuts_dir.exists():
+            try:
+                shutil.rmtree(shortcuts_dir)
+                logs.append(f"Доступных папок нет — папка «{SHORTCUTS_FOLDER_NAME}» удалена")
+            except Exception as exc:
+                logs.append(f"Не удалось удалить пустую папку ярлыков: {exc}")
+        else:
+            logs.append("Доступных папок нет — ярлыки не требуются")
+        return logs
+
+    shortcuts_dir.mkdir(parents=True, exist_ok=True)
+
+    # Remove stale / revoked / renamed shortcuts inside the folder
+    removed_stale = 0
+    for existing in list(shortcuts_dir.glob("*.lnk")):
+        if existing.name not in desired:
+            try:
+                existing.unlink()
+                removed_stale += 1
+            except Exception:
+                pass
+
+    # Create/refresh all desired shortcuts
+    _create_shortcuts_batch(shortcuts_dir, desired)
+
+    # Ensure folder & shortcuts inherit Desktop ACL and are readable/executable by the employee
+    if desktop_root_override is None:
         try:
-            lnk_path.unlink()
-            return f"Ярлык удалён: {node.shortcut_filename}"
-        except Exception as exc:
-            return f"Не удалось удалить ярлык {node.shortcut_filename}: {exc}"
-    return None
+            _run_hidden(
+                [
+                    "icacls",
+                    str(shortcuts_dir),
+                    "/inheritance:e",
+                    "/grant",
+                    f"{username}:(OI)(CI)RX",
+                    "/T",
+                    "/Q",
+                ],
+                timeout=15.0,
+            )
+        except Exception:
+            pass
+
+    summary = f"Папка ярлыков синхронизирована (ярлыков: {len(desired)}"
+    if removed_stale > 0:
+        summary += f", удалено устаревших: {removed_stale}"
+    summary += ")"
+    logs.append(summary)
+    return logs
+
+
+def sync_all_employees_shortcuts(
+    root_folder: str | Path,
+    on_progress: Callable[[str, float], None] | None = None,
+) -> list[str]:
+    """Synchronize shortcut folders for all non-admin employees in one pass."""
+    if on_progress:
+        on_progress("Сканирование папок Яндекс Диска и списка сотрудников...", 0.05)
+
+    folders = scan_yandex_folders(root_folder)
+    employees = get_non_admin_employees()
+    if not employees:
+        return ["Нет локальных сотрудников (без прав администратора) для обновления ярлыков."]
+
+    logs: list[str] = []
+    total = len(employees)
+    for idx, emp in enumerate(employees, start=1):
+        if on_progress:
+            on_progress(f"Обновление ярлыков ({idx}/{total}): {emp.username}...", idx / total)
+        emp_logs = sync_user_shortcuts_folder(emp.username, folders)
+        logs.append(f"• {emp.username}: " + "; ".join(emp_logs))
+
+    if on_progress:
+        on_progress("Готово! Ярлыки обновлены для всех сотрудников.", 1.0)
+    return logs
 
 
 def apply_user_permissions_batch(
     root_folder: str | Path,
     username: str,
     changes: list[tuple[FolderNode, str]],
+    folders: list[FolderNode] | None = None,
     manage_shortcuts: bool = True,
     on_progress: Callable[[str, float], None] | None = None,
-) -> list[str]:
+) -> tuple[list[str], dict[str, str]]:
     """
-    Apply root protection + list of (FolderNode, target_level) changes for `username`.
-    Returns log lines describing every action taken.
+    Apply root protection + list of (FolderNode, target_level) changes for `username`,
+    then re-read real NTFS permissions and (if enabled) fully sync the user's shortcut folder.
+    Returns (log_lines, fresh_perms).
     """
     logs: list[str] = []
-    total_steps = max(1, len(changes) + 1)
+    extra_steps = 2 if manage_shortcuts else 1
+    total_steps = max(1, len(changes) + extra_steps)
 
     if on_progress:
         on_progress("Проверка и защита корневой папки Яндекс Диска...", 0.05)
@@ -390,11 +539,17 @@ def apply_user_permissions_batch(
         )
         logs.append(f"✓ {node.name} → {level_labels.get(target_level, target_level)}")
 
-        if manage_shortcuts:
-            sc_note = sync_desktop_shortcut(username, node, target_level)
-            if sc_note:
-                logs.append(f"   ↳ {sc_note}")
+    all_folders = folders if folders is not None else scan_yandex_folders(root_folder)
+    all_paths = [n.key for n in all_folders] + [c.key for n in all_folders for c in n.children]
+    fresh_perms = read_user_permissions(username, all_paths)
+
+    if manage_shortcuts:
+        if on_progress:
+            on_progress(f"Синхронизация папки ярлыков для {username}...", (len(changes) + 1) / total_steps)
+        sc_logs = sync_user_shortcuts_folder(username, all_folders, perms=fresh_perms)
+        for line in sc_logs:
+            logs.append(f"↳ {line}")
 
     if on_progress:
         on_progress("Готово! Все права успешно применены.", 1.0)
-    return logs
+    return logs, fresh_perms

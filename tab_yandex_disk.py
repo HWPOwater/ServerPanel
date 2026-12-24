@@ -20,6 +20,8 @@ from yandex_disk_manager import (
     get_non_admin_employees,
     read_user_permissions,
     scan_yandex_folders,
+    sync_all_employees_shortcuts,
+    sync_user_shortcuts_folder,
 )
 
 LABEL_NONE = "Нет доступа"
@@ -248,7 +250,7 @@ class YandexDiskTab(ctk.CTkFrame):
         self.user_menu = ctk.CTkOptionMenu(
             top_tb,
             values=["Загрузка..."],
-            width=220,
+            width=195,
             height=34,
             corner_radius=9,
             fg_color=COLORS["bg_input"],
@@ -262,6 +264,41 @@ class YandexDiskTab(ctk.CTkFrame):
             command=self._on_user_selected,
         )
         self.user_menu.pack(side="left")
+
+        sc_btns = ctk.CTkFrame(top_tb, fg_color="transparent")
+        sc_btns.pack(side="right")
+
+        self.sync_one_btn = ctk.CTkButton(
+            sc_btns,
+            text="🔗 Обновить ярлыки",
+            width=155,
+            height=34,
+            corner_radius=9,
+            fg_color=COLORS["bg_elevated"],
+            hover_color=COLORS["bg_elevated_hover"],
+            border_color=COLORS["border"],
+            border_width=1,
+            text_color=COLORS["text_primary"],
+            font=FONTS["small_bold"],
+            command=self._sync_selected_shortcuts,
+        )
+        self.sync_one_btn.pack(side="left", padx=(0, 8))
+
+        self.sync_all_btn = ctk.CTkButton(
+            sc_btns,
+            text="🔗 Обновить ярлыки всем",
+            width=185,
+            height=34,
+            corner_radius=9,
+            fg_color=COLORS["bg_elevated"],
+            hover_color=COLORS["bg_elevated_hover"],
+            border_color=COLORS["border"],
+            border_width=1,
+            text_color=COLORS["text_primary"],
+            font=FONTS["small_bold"],
+            command=self._sync_all_shortcuts,
+        )
+        self.sync_all_btn.pack(side="left")
 
         self.shortcuts_var = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
@@ -342,6 +379,8 @@ class YandexDiskTab(ctk.CTkFrame):
         self.refresh_btn.configure(state=state)
         self.apply_btn.configure(state=state)
         self.user_menu.configure(state=state)
+        self.sync_one_btn.configure(state=state)
+        self.sync_all_btn.configure(state=state)
         if status_text is not None:
             self.status_lbl.configure(text=status_text)
 
@@ -591,21 +630,88 @@ class YandexDiskTab(ctk.CTkFrame):
 
         def worker() -> None:
             try:
-                logs = apply_user_permissions_batch(
+                logs, fresh_perms = apply_user_permissions_batch(
                     root_folder=root_dir,
                     username=username,
                     changes=changes,
+                    folders=self._folders,
                     manage_shortcuts=manage_shortcuts,
                     on_progress=on_progress,
                 )
-                # Re-read real NTFS state to guarantee UI reflects disk truth
-                all_paths = [n.key for n in self._all_folder_nodes()]
-                fresh_perms = read_user_permissions(username, all_paths)
                 self.after(0, lambda: self._on_apply_success(username, logs, fresh_perms))
             except Exception as exc:
                 self.after(0, lambda: self._on_apply_error(str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _sync_selected_shortcuts(self) -> None:
+        """Rebuild shortcut folder for the currently selected employee from real NTFS ACLs."""
+        if self._busy:
+            return
+        if not self._selected_user or self._selected_user == "Нет сотрудников":
+            show_message_modal(
+                self.winfo_toplevel(),
+                "Сотрудник не выбран",
+                "Выберите сотрудника из списка, чтобы обновить его ярлыки.",
+                "warning",
+            )
+            return
+
+        username = self._selected_user
+        root_dir = self._root_path()
+        self._set_busy(True, f"Синхронизация ярлыков для «{username}»...")
+        self.status_lbl.configure(text_color=COLORS["accent_text"])
+        self.progress.set(0.3)
+
+        def worker() -> None:
+            try:
+                folders = self._folders or scan_yandex_folders(root_dir)
+                logs = sync_user_shortcuts_folder(username, folders)
+                self.after(0, lambda: self._on_shortcuts_done(f"Ярлыки обновлены — {username}", logs))
+            except Exception as exc:
+                self.after(0, lambda: self._on_apply_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _sync_all_shortcuts(self) -> None:
+        """Synchronize shortcut folders for all non-admin employees in one click."""
+        if self._busy:
+            return
+
+        root_dir = self._root_path()
+        self._set_busy(True, "Обновление ярлыков для всех сотрудников...")
+        self.status_lbl.configure(text_color=COLORS["accent_text"])
+        self.progress.set(0.05)
+
+        def on_progress(text: str, frac: float) -> None:
+            self.after(
+                0,
+                lambda: (
+                    self.status_lbl.configure(text=text),
+                    self.progress.set(frac),
+                ),
+            )
+
+        def worker() -> None:
+            try:
+                logs = sync_all_employees_shortcuts(root_dir, on_progress=on_progress)
+                self.after(0, lambda: self._on_shortcuts_done("Ярлыки обновлены для всех сотрудников", logs))
+            except Exception as exc:
+                self.after(0, lambda: self._on_apply_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_shortcuts_done(self, title: str, logs: list[str]) -> None:
+        self._set_busy(False, title)
+        self.status_lbl.configure(text_color=COLORS["success_text"])
+        self.progress.set(1.0)
+        self.toast.show(title, "success")
+        show_message_modal(
+            self.winfo_toplevel(),
+            title,
+            "\n".join(logs),
+            "success",
+        )
 
     def _on_apply_success(
         self,
