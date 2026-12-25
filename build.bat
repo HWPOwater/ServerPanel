@@ -22,11 +22,13 @@ if %errorlevel% neq 0 (
 python -m PyInstaller ^
     --noconfirm ^
     --clean ^
+    --noupx ^
     --noconsole ^
     --onefile ^
     --uac-admin ^
     --name "ServerPanel" ^
     --icon "assets\icon.ico" ^
+    --version-file "version_info.txt" ^
     --add-data "assets;assets" ^
     --collect-all customtkinter ^
     main.py

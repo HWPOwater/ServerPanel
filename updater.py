@@ -103,14 +103,15 @@ def check_for_update(timeout: float = 6.0) -> ReleaseInfo | None:
 
 
 def cleanup_leftover_update_files() -> None:
-    """Remove any leftover ServerPanel_update.exe next to the running exe (from older versions)."""
+    """Remove any leftover staging files next to the running exe after an update."""
     if not getattr(sys, "frozen", False):
         return
     try:
-        exe_dir = Path(sys.executable).resolve().parent
-        for name in ("ServerPanel_update.exe", "ServerPanel.exe.old"):
+        current_exe = Path(sys.executable).resolve()
+        exe_dir = current_exe.parent
+        for name in ("ServerPanel_update.exe", "ServerPanel_new.exe", "ServerPanel.exe.old", "_sp_updater.bat"):
             leftover = exe_dir / name
-            if leftover.is_file():
+            if leftover.is_file() and leftover != current_exe:
                 try:
                     leftover.unlink()
                 except Exception:
@@ -124,7 +125,8 @@ def download_and_prepare_update(
     on_progress: Callable[[float, str], None] | None = None,
 ) -> Path:
     """
-    Download the new ServerPanel.exe into %TEMP% (never creates a duplicate file on Desktop).
+    Download the new ServerPanel.exe directly into the application's own directory
+    (which is excluded in Windows Defender) rather than %TEMP%.
     Returns path to the downloaded staging .exe file.
     """
     if not getattr(sys, "frozen", False):
@@ -133,7 +135,14 @@ def download_and_prepare_update(
             "(сейчас запущен исходный Python-скрипт)."
         )
 
-    staging_exe = Path(tempfile.gettempdir()) / f"ServerPanel_update_{os.getpid()}.exe"
+    current_exe = Path(sys.executable).resolve()
+    exe_dir = current_exe.parent
+    staging_name = (
+        "ServerPanel_new.exe"
+        if current_exe.name.lower() == "serverpanel_update.exe"
+        else "ServerPanel_update.exe"
+    )
+    staging_exe = exe_dir / staging_name
 
     try:
         with requests.get(
@@ -182,14 +191,13 @@ def _build_clean_env() -> dict[str, str]:
 
 def launch_updater_and_replace(staging_exe: Path) -> None:
     """
-    Spawn a detached, silent .bat helper with cleaned environment (no _PYI_* / _MEI* vars)
-    that waits for this process to exit, overwrites ServerPanel.exe in place from %TEMP%,
-    deletes the temp file, and relaunches the updated ServerPanel.exe cleanly.
+    Spawn a detached, silent .bat helper inside the application directory with cleaned environment
+    (no _PYI_* / _MEI* vars) that waits for this process to exit, replaces ServerPanel.exe in place
+    from staging_exe, removes staging_exe and itself, and relaunches ServerPanel.exe cleanly.
     """
     current_exe = Path(sys.executable).resolve()
     exe_dir = current_exe.parent
-    pid = os.getpid()
-    bat_path = Path(tempfile.gettempdir()) / f"serverpanel_update_{pid}.bat"
+    bat_path = exe_dir / "_sp_updater.bat"
 
     bat_content = (
         "@echo off\r\n"
@@ -199,7 +207,7 @@ def launch_updater_and_replace(staging_exe: Path) -> None:
         "timeout /t 2 /nobreak >nul\r\n"
         "set RETRIES=0\r\n"
         ":retry\r\n"
-        f'copy /Y "{staging_exe}" "{current_exe}" >nul 2>&1\r\n'
+        f'move /Y "{staging_exe}" "{current_exe}" >nul 2>&1\r\n'
         "if %errorlevel% neq 0 (\r\n"
         "  set /a RETRIES+=1\r\n"
         "  if %RETRIES% lss 20 (\r\n"
@@ -207,10 +215,9 @@ def launch_updater_and_replace(staging_exe: Path) -> None:
         "    goto retry\r\n"
         "  )\r\n"
         f'  del /F /Q "{staging_exe}" >nul 2>&1\r\n'
+        '  del /F /Q "%~f0" >nul 2>&1\r\n'
         "  exit /b 1\r\n"
         ")\r\n"
-        f'del /F /Q "{staging_exe}" >nul 2>&1\r\n'
-        f'del /F /Q "{exe_dir / "ServerPanel_update.exe"}" >nul 2>&1\r\n'
         f'start "" /D "{exe_dir}" "{current_exe}"\r\n'
         'del /F /Q "%~f0" >nul 2>&1\r\n'
     )
