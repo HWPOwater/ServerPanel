@@ -19,6 +19,8 @@ from yandex_disk_manager import (
     apply_user_permissions_batch,
     get_non_admin_employees,
     read_user_permissions,
+    repair_owner_permissions,
+    resolve_yandex_owner,
     scan_yandex_folders,
     sync_all_employees_shortcuts,
     sync_user_shortcuts_folder,
@@ -300,9 +302,12 @@ class YandexDiskTab(ctk.CTkFrame):
         )
         self.sync_all_btn.pack(side="left")
 
+        bottom_tb = ctk.CTkFrame(tb_inner, fg_color="transparent")
+        bottom_tb.pack(fill="x", pady=(10, 0))
+
         self.shortcuts_var = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
-            tb_inner,
+            bottom_tb,
             text="Автоматически создавать/удалять ярлыки на рабочем столе сотрудника",
             variable=self.shortcuts_var,
             font=FONTS["small"],
@@ -312,7 +317,23 @@ class YandexDiskTab(ctk.CTkFrame):
             border_color=COLORS["border_strong"],
             checkbox_width=18,
             checkbox_height=18,
-        ).pack(anchor="w", pady=(10, 0))
+        ).pack(side="left")
+
+        self.repair_owner_btn = ctk.CTkButton(
+            bottom_tb,
+            text="🔧 Починить права владельца",
+            width=215,
+            height=30,
+            corner_radius=8,
+            fg_color=COLORS["warning_soft"],
+            hover_color=COLORS["warning"],
+            border_color=COLORS["warning"],
+            border_width=1,
+            text_color=COLORS["warning_text"],
+            font=FONTS["small_bold"],
+            command=self._repair_owner_rights,
+        )
+        self.repair_owner_btn.pack(side="right")
 
         # Scrollable folder list
         self.scroll = ctk.CTkScrollableFrame(
@@ -360,6 +381,9 @@ class YandexDiskTab(ctk.CTkFrame):
     def _root_path(self) -> str:
         return str(self.config.get("yandex_disk_folder") or r"C:\Yandex.Disk")
 
+    def _owner_account(self) -> str:
+        return resolve_yandex_owner(str(self.config.get("yandex_disk_owner") or ""))
+
     def on_config_updated(self) -> None:
         self.subtitle_lbl.configure(
             text=f"Управление правами доступа (NTFS) к папкам в {self._root_path()}"
@@ -381,6 +405,7 @@ class YandexDiskTab(ctk.CTkFrame):
         self.user_menu.configure(state=state)
         self.sync_one_btn.configure(state=state)
         self.sync_all_btn.configure(state=state)
+        self.repair_owner_btn.configure(state=state)
         if status_text is not None:
             self.status_lbl.configure(text=status_text)
 
@@ -613,6 +638,7 @@ class YandexDiskTab(ctk.CTkFrame):
 
         username = self._selected_user
         root_dir = self._root_path()
+        owner_name = self._owner_account()
         manage_shortcuts = bool(self.shortcuts_var.get())
 
         self._set_busy(True, f"Применение прав для «{username}»...")
@@ -636,9 +662,48 @@ class YandexDiskTab(ctk.CTkFrame):
                     changes=changes,
                     folders=self._folders,
                     manage_shortcuts=manage_shortcuts,
+                    owner=owner_name,
                     on_progress=on_progress,
                 )
                 self.after(0, lambda: self._on_apply_success(username, logs, fresh_perms))
+            except Exception as exc:
+                self.after(0, lambda: self._on_apply_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _repair_owner_rights(self) -> None:
+        """Restore explicit Full Control for the Yandex.Disk owner across C:\\Yandex.Disk."""
+        if self._busy:
+            return
+
+        root_dir = self._root_path()
+        owner_name = self._owner_account()
+        self._set_busy(True, f"Восстановление прав владельца «{owner_name}»...")
+        self.status_lbl.configure(text_color=COLORS["accent_text"])
+        self.progress.set(0.1)
+
+        def on_progress(text: str, frac: float) -> None:
+            self.after(
+                0,
+                lambda: (
+                    self.status_lbl.configure(text=text),
+                    self.progress.set(frac),
+                ),
+            )
+
+        def worker() -> None:
+            try:
+                logs = repair_owner_permissions(
+                    root_folder=root_dir,
+                    owner=owner_name,
+                    on_progress=on_progress,
+                )
+                self.after(
+                    0,
+                    lambda: self._on_shortcuts_done(
+                        f"Права владельца «{owner_name}» восстановлены", logs
+                    ),
+                )
             except Exception as exc:
                 self.after(0, lambda: self._on_apply_error(str(exc)))
 

@@ -147,6 +147,14 @@ class SettingsTab(ctk.CTkFrame):
             row=1,
             col=0,
         )
+        self._add_field(
+            grid2,
+            "yandex_disk_owner",
+            "Аккаунт владельца Яндекс Диска",
+            "Boss-X",
+            row=1,
+            col=1,
+        )
 
         # Bottom action bar
         action_bar = ctk.CTkFrame(self, fg_color="transparent")

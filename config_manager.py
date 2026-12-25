@@ -34,6 +34,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "server_ip": "192.168.1.110",
     "shared_folder": r"C:\Shared",
     "yandex_disk_folder": r"C:\Yandex.Disk",
+    "yandex_disk_owner": "Boss-X",
 }
 
 

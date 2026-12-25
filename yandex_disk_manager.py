@@ -14,6 +14,7 @@ from windows_manager import (
     _ps_quote,
     _run_hidden,
     _run_powershell,
+    get_current_username,
     get_local_users,
 )
 
@@ -214,14 +215,25 @@ $result | ConvertTo-Json -Compress
     return {p: PERM_NONE for p in folder_paths}
 
 
-def ensure_root_permissions(root_folder: str | Path) -> None:
+def resolve_yandex_owner(configured_owner: str | None = None) -> str:
+    """Return configured Yandex.Disk owner account (e.g. Boss-X) or current Windows user."""
+    cleaned = (configured_owner or "").strip()
+    return cleaned or get_current_username()
+
+
+def ensure_root_permissions(
+    root_folder: str | Path,
+    owner: str | None = None,
+) -> None:
     """
     Enforce strict NTFS permissions on C:\\Yandex.Disk root:
       - SYSTEM (*S-1-5-18): (OI)(CI)F
       - Administrators (*S-1-5-32-544): (OI)(CI)F
-      - Users (*S-1-5-32-545): (X,RA,REA)  (Traverse + ReadAttributes + ReadExtendedAttributes, no inheritance, no ListDirectory)
+      - Owner (<owner>): (OI)(CI)F  (explicit Full Control so UAC split-token apps like Yandex.Disk/PRO100 work)
+      - Users (*S-1-5-32-545): (X,RA,REA)  (Traverse + ReadAttributes + ReadExtendedAttributes, no inheritance)
     """
     root_str = str(Path(root_folder))
+    owner_name = resolve_yandex_owner(owner)
     proc = _run_hidden(
         [
             "icacls",
@@ -231,6 +243,8 @@ def ensure_root_permissions(root_folder: str | Path) -> None:
             f"{SID_SYSTEM}:(OI)(CI)F",
             "/grant:r",
             f"{SID_ADMINS}:(OI)(CI)F",
+            "/grant:r",
+            f"{owner_name}:(OI)(CI)F",
             "/grant:r",
             f"{SID_USERS}:(X,RA,REA)",
             "/Q",
@@ -242,6 +256,55 @@ def ensure_root_permissions(root_folder: str | Path) -> None:
         raise WindowsSystemError(
             f"Не удалось настроить права корневой папки {root_str}. {msg}".strip()
         )
+
+
+def repair_owner_permissions(
+    root_folder: str | Path,
+    owner: str | None = None,
+    on_progress: Callable[[str, float], None] | None = None,
+) -> list[str]:
+    """
+    Restore explicit Full Control for the Yandex.Disk owner across the entire root tree
+    without disturbing any employees' permissions:
+      1. Ensures root permissions (SYSTEM, Admins, Owner, Users Traverse/RA/REA).
+      2. Runs `icacls "<root>" /grant "<owner>:(OI)(CI)F" /T /C /Q`.
+    """
+    root_str = _normalize_folder_path(root_folder)
+    if not Path(root_str).is_dir():
+        raise WindowsSystemError(f"Папка Яндекс Диска не найдена: {root_str}")
+
+    owner_name = resolve_yandex_owner(owner)
+    logs: list[str] = []
+
+    if on_progress:
+        on_progress(f"Проверка прав корня {root_str}...", 0.25)
+    ensure_root_permissions(root_str, owner=owner_name)
+    logs.append(f"✓ Корень {root_str}: SYSTEM(F), Admins(F), {owner_name}(F), Users(X,RA,REA)")
+
+    if on_progress:
+        on_progress(f"Восстановление полного доступа «{owner_name}» ко всем подпапкам...", 0.65)
+    proc = _run_hidden(
+        [
+            "icacls",
+            root_str,
+            "/grant",
+            f"{owner_name}:(OI)(CI)F",
+            "/T",
+            "/C",
+            "/Q",
+        ],
+        timeout=120.0,
+    )
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "").strip()
+        raise WindowsSystemError(
+            f"Не удалось восстановить права владельца «{owner_name}» на {root_str}. {msg}".strip()
+        )
+
+    logs.append(f"✓ Полный доступ «{owner_name}» восстановлен для всех подпапок и файлов")
+    if on_progress:
+        on_progress("Готово! Права владельца успешно восстановлены.", 1.0)
+    return logs
 
 
 def _is_inheritance_disabled(folder_path: str) -> bool:
@@ -259,19 +322,19 @@ def apply_folder_permission(
     username: str,
     level: str,
     folder_depth: int = 1,
+    owner: str | None = None,
 ) -> None:
     """
     Apply NTFS permission (`none`, `read`, `full`) for `username` on `folder_path` via icacls.
     - Ensures inheritance from parent/root is disabled without wiping other employees' rights.
-    - Guarantees SYSTEM (*S-1-5-18:(OI)(CI)F) and Administrators (*S-1-5-32-544:(OI)(CI)F).
+    - Guarantees SYSTEM (*S-1-5-18:(OI)(CI)F), Administrators (*S-1-5-32-544:(OI)(CI)F),
+      and explicit owner (<owner>:(OI)(CI)F) for UAC compatibility.
     - Applies /remove:g, /grant:r (OI)(CI)RX, or /grant:r (OI)(CI)M.
     """
     path_str = str(Path(folder_path))
+    owner_name = resolve_yandex_owner(owner)
 
-    # Step 1: Ensure inheritance is disabled cleanly and SYSTEM + Admins always retain Full Control.
-    # For level 1: /inheritance:r drops root's Users:(X) and inherited ACEs while preserving all explicit employee ACEs.
-    # For level 2: if inheritance is still enabled, /inheritance:d converts parent's employee ACEs into explicit ACEs
-    # so other employees don't lose access to this subfolder when we customize access for `username`.
+    # Step 1: Ensure inheritance is disabled cleanly and SYSTEM + Admins + Owner retain Full Control.
     if folder_depth >= 2 and not _is_inheritance_disabled(path_str):
         prep_args = [
             "icacls",
@@ -281,6 +344,8 @@ def apply_folder_permission(
             f"{SID_SYSTEM}:(OI)(CI)F",
             "/grant:r",
             f"{SID_ADMINS}:(OI)(CI)F",
+            "/grant:r",
+            f"{owner_name}:(OI)(CI)F",
             "/Q",
         ]
     else:
@@ -292,6 +357,8 @@ def apply_folder_permission(
             f"{SID_SYSTEM}:(OI)(CI)F",
             "/grant:r",
             f"{SID_ADMINS}:(OI)(CI)F",
+            "/grant:r",
+            f"{owner_name}:(OI)(CI)F",
             "/Q",
         ]
 
@@ -604,21 +671,26 @@ def apply_user_permissions_batch(
     changes: list[tuple[FolderNode, str]],
     folders: list[FolderNode] | None = None,
     manage_shortcuts: bool = True,
+    owner: str | None = None,
     on_progress: Callable[[str, float], None] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """
     Apply root protection + list of (FolderNode, target_level) changes for `username`,
     then re-read real NTFS permissions and (if enabled) fully sync the user's shortcut folder.
+    Always preserves explicit Full Control for `owner` (e.g. Boss-X) under UAC.
     Returns (log_lines, fresh_perms).
     """
+    owner_name = resolve_yandex_owner(owner)
     logs: list[str] = []
     extra_steps = 2 if manage_shortcuts else 1
     total_steps = max(1, len(changes) + extra_steps)
 
     if on_progress:
         on_progress("Проверка и защита корневой папки Яндекс Диска...", 0.05)
-    ensure_root_permissions(root_folder)
-    logs.append(f"✓ Корневая папка {root_folder}: SYSTEM(F), Admins(F), Users(X,RA,REA)")
+    ensure_root_permissions(root_folder, owner=owner_name)
+    logs.append(
+        f"✓ Корневая папка {root_folder}: SYSTEM(F), Admins(F), {owner_name}(F), Users(X,RA,REA)"
+    )
 
     level_labels = {
         PERM_NONE: "Нет доступа",
@@ -636,6 +708,7 @@ def apply_user_permissions_batch(
             username=username,
             level=target_level,
             folder_depth=node.level,
+            owner=owner_name,
         )
         logs.append(f"✓ {node.name} → {level_labels.get(target_level, target_level)}")
 
