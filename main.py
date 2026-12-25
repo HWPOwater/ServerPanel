@@ -19,6 +19,7 @@ from ui_theme import COLORS, FONTS, apply_dark_titlebar
 from updater import (
     ReleaseInfo,
     check_for_update,
+    cleanup_leftover_update_files,
     download_and_prepare_update,
     launch_updater_and_replace,
 )
@@ -175,9 +176,15 @@ class UpdateModal(BaseModal):
         self.progress.set(1.0)
         try:
             launch_updater_and_replace(staging_path)
-            self.after(300, self.app._on_close)
+            self.after(200, self._exit_for_update)
         except Exception as exc:
             self._on_error(str(exc))
+
+    def _exit_for_update(self) -> None:
+        try:
+            self.app._on_close()
+        finally:
+            os._exit(0)
 
     def _on_error(self, err: str) -> None:
         self._downloading = False
@@ -237,7 +244,8 @@ class ServerPanelApp(ctk.CTk):
         self.select_tab("employees")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Silent background check for GitHub Releases updates
+        # Clean up any leftover update file from previous versions & check GitHub Releases
+        cleanup_leftover_update_files()
         self._available_release: ReleaseInfo | None = None
         self.after(1500, self._check_updates_async)
 

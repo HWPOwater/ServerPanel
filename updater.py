@@ -102,12 +102,29 @@ def check_for_update(timeout: float = 6.0) -> ReleaseInfo | None:
     )
 
 
+def cleanup_leftover_update_files() -> None:
+    """Remove any leftover ServerPanel_update.exe next to the running exe (from older versions)."""
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        exe_dir = Path(sys.executable).resolve().parent
+        for name in ("ServerPanel_update.exe", "ServerPanel.exe.old"):
+            leftover = exe_dir / name
+            if leftover.is_file():
+                try:
+                    leftover.unlink()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def download_and_prepare_update(
     release: ReleaseInfo,
     on_progress: Callable[[float, str], None] | None = None,
 ) -> Path:
     """
-    Download the new ServerPanel.exe next to the running executable.
+    Download the new ServerPanel.exe into %TEMP% (never creates a duplicate file on Desktop).
     Returns path to the downloaded staging .exe file.
     """
     if not getattr(sys, "frozen", False):
@@ -116,8 +133,7 @@ def download_and_prepare_update(
             "(сейчас запущен исходный Python-скрипт)."
         )
 
-    current_exe = Path(sys.executable).resolve()
-    staging_exe = current_exe.with_name("ServerPanel_update.exe")
+    staging_exe = Path(tempfile.gettempdir()) / f"ServerPanel_update_{os.getpid()}.exe"
 
     try:
         with requests.get(
@@ -167,10 +183,11 @@ def _build_clean_env() -> dict[str, str]:
 def launch_updater_and_replace(staging_exe: Path) -> None:
     """
     Spawn a detached, silent .bat helper with cleaned environment (no _PYI_* / _MEI* vars)
-    that waits for this process to exit, replaces ServerPanel.exe with staging_exe,
-    and relaunches the new ServerPanel.exe cleanly.
+    that waits for this process to exit, overwrites ServerPanel.exe in place from %TEMP%,
+    deletes the temp file, and relaunches the updated ServerPanel.exe cleanly.
     """
     current_exe = Path(sys.executable).resolve()
+    exe_dir = current_exe.parent
     pid = os.getpid()
     bat_path = Path(tempfile.gettempdir()) / f"serverpanel_update_{pid}.bat"
 
@@ -182,17 +199,20 @@ def launch_updater_and_replace(staging_exe: Path) -> None:
         "timeout /t 2 /nobreak >nul\r\n"
         "set RETRIES=0\r\n"
         ":retry\r\n"
-        f'move /Y "{staging_exe}" "{current_exe}" >nul 2>&1\r\n'
+        f'copy /Y "{staging_exe}" "{current_exe}" >nul 2>&1\r\n'
         "if %errorlevel% neq 0 (\r\n"
         "  set /a RETRIES+=1\r\n"
-        "  if %RETRIES% lss 10 (\r\n"
+        "  if %RETRIES% lss 20 (\r\n"
         "    timeout /t 1 /nobreak >nul\r\n"
         "    goto retry\r\n"
         "  )\r\n"
+        f'  del /F /Q "{staging_exe}" >nul 2>&1\r\n'
         "  exit /b 1\r\n"
         ")\r\n"
-        f'start "" "{current_exe}"\r\n'
-        'del "%~f0" >nul 2>&1\r\n'
+        f'del /F /Q "{staging_exe}" >nul 2>&1\r\n'
+        f'del /F /Q "{exe_dir / "ServerPanel_update.exe"}" >nul 2>&1\r\n'
+        f'start "" /D "{exe_dir}" "{current_exe}"\r\n'
+        'del /F /Q "%~f0" >nul 2>&1\r\n'
     )
     bat_path.write_text(bat_content, encoding="utf-8")
 
