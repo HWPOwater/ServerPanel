@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import threading
@@ -9,7 +10,7 @@ import threading
 import customtkinter as ctk
 from PIL import Image
 
-from config_manager import ConfigManager, get_resource_path
+from config_manager import ConfigManager, get_data_dir, get_resource_path
 from personal_disk_manager import inspect_personal_disk_status
 from tab_employees import EmployeesTab
 from tab_server import ServerTab
@@ -88,7 +89,7 @@ class UpdateModal(BaseModal):
 
         self.status_lbl = ctk.CTkLabel(
             card,
-            text="Настройки (config.json) и папка Employees сохранятся.",
+            text=f"Настройки и файлы сотрудников хранятся в {get_data_dir()} и сохранятся.",
             font=FONTS["small"],
             text_color=COLORS["text_muted"],
             anchor="w",
@@ -183,6 +184,7 @@ class UpdateModal(BaseModal):
 
     def _exit_for_update(self) -> None:
         try:
+            _release_single_instance_mutex()
             self.app._on_close()
         finally:
             os._exit(0)
@@ -493,10 +495,84 @@ class ServerPanelApp(ctk.CTk):
         server_tab = self.tabs.get("server")
         if isinstance(server_tab, ServerTab):
             server_tab.stop()
+        _release_single_instance_mutex()
         self.destroy()
 
 
+_MUTEX_HANDLE: int | None = None
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_single_instance_mutex() -> bool:
+    """
+    Acquire a system-wide Windows Named Mutex to prevent launching two parallel copies.
+    Returns True if this is the first instance, False if another copy is already running.
+    """
+    global _MUTEX_HANDLE
+    if sys.platform != "win32":
+        return True
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+
+    for mutex_name in (
+        "Global\\ServerPanel_SingleInstance_GreyMebel",
+        "Local\\ServerPanel_SingleInstance_GreyMebel",
+    ):
+        ctypes.set_last_error(0)
+        handle = kernel32.CreateMutexW(None, False, mutex_name)
+        err = ctypes.get_last_error()
+        if handle:
+            if err == _ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
+                return False
+            _MUTEX_HANDLE = handle
+            return True
+    return True
+
+
+def _release_single_instance_mutex() -> None:
+    global _MUTEX_HANDLE
+    if _MUTEX_HANDLE and sys.platform == "win32":
+        try:
+            ctypes.windll.kernel32.CloseHandle(_MUTEX_HANDLE)
+        except Exception:
+            pass
+        _MUTEX_HANDLE = None
+
+
+def _focus_existing_window() -> None:
+    """Bring an already-running ServerPanel window to the foreground."""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def callback(hwnd, _lparam):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if buf.value.startswith(f"{APP_NAME} "):
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    user32.SetForegroundWindow(hwnd)
+                    return False
+            return True
+
+        user32.EnumWindows(EnumWindowsProc(callback), 0)
+    except Exception:
+        pass
+
+
 def main() -> None:
+    if not _acquire_single_instance_mutex():
+        _focus_existing_window()
+        sys.exit(0)
+
     app = ServerPanelApp()
     app.mainloop()
 

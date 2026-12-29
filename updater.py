@@ -189,43 +189,174 @@ def _build_clean_env() -> dict[str, str]:
     }
 
 
+def _is_dedicated_install_dir(install_dir: Path) -> bool:
+    """
+    Return True only if install_dir is a dedicated ServerPanel folder (e.g. C:\\ServerPanel),
+    NOT a shared user folder like Desktop, Downloads, Documents, or drive root.
+    """
+    norm = str(install_dir.resolve()).rstrip("\\").lower()
+    if len(norm) <= 3:  # Drive root like C:
+        return False
+    name = install_dir.name.lower()
+    unsafe_names = {
+        "desktop",
+        "рабочий стол",
+        "downloads",
+        "загрузки",
+        "documents",
+        "документы",
+        "users",
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "temp",
+    }
+    if name in unsafe_names:
+        return False
+    return "serverpanel" in name
+
+
+def _build_updater_ps1(
+    pid: int,
+    install_dir: Path,
+    target_exe: Path,
+    staging_exe: Path,
+    clean_install_dir: bool,
+) -> str:
+    """Generate external PowerShell updater script executed from %TEMP%."""
+    def _q(val: str) -> str:
+        return "'" + val.replace("'", "''") + "'"
+
+    clean_flag = "$true" if clean_install_dir else "$false"
+    return f"""$ErrorActionPreference = 'SilentlyContinue'
+
+# 1. Strip all PyInstaller onefile environment variables before launching new exe
+Get-ChildItem Env: | Where-Object {{ $_.Name -like '_PYI_*' -or $_.Name -like '_MEI*' }} | ForEach-Object {{
+    Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
+}}
+
+$oldPid      = {pid}
+$installDir  = {_q(str(install_dir))}
+$targetExe   = {_q(str(target_exe))}
+$stagingExe  = {_q(str(staging_exe))}
+$cleanDir    = {clean_flag}
+$selfScript  = $MyInvocation.MyCommand.Path
+
+# 2. Wait up to 5 seconds (10 x 500ms) for old process to exit gracefully
+for ($i = 0; $i -lt 10; $i++) {{
+    $p = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+    if (-not $p) {{ break }}
+    Start-Sleep -Milliseconds 500
+}}
+
+# 3. Force-kill entire process tree if still alive + control kill by image name
+if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {{
+    & taskkill.exe /F /T /PID $oldPid 2>$null | Out-Null
+}}
+if (Get-Process -Name 'ServerPanel' -ErrorAction SilentlyContinue) {{
+    & taskkill.exe /F /IM ServerPanel.exe 2>$null | Out-Null
+}}
+
+# 4. Wait until target ServerPanel.exe file lock is fully released (up to 10 x 500ms)
+$unlocked = $false
+for ($attempt = 0; $attempt -lt 10; $attempt++) {{
+    if (-not (Test-Path -LiteralPath $targetExe)) {{
+        $unlocked = $true
+        break
+    }}
+    try {{
+        Remove-Item -LiteralPath $targetExe -Force -ErrorAction Stop
+        $unlocked = $true
+        break
+    }} catch {{
+        Start-Sleep -Milliseconds 500
+    }}
+}}
+
+if (-not $unlocked) {{
+    # Last resort: kill again and retry once
+    & taskkill.exe /F /IM ServerPanel.exe 2>$null | Out-Null
+    Start-Sleep -Milliseconds 500
+    Remove-Item -LiteralPath $targetExe -Force -ErrorAction SilentlyContinue
+}}
+
+# 5. Clean old program files in install directory (NEVER touches %ProgramData%\\ServerPanel)
+if ($cleanDir) {{
+    Get-ChildItem -LiteralPath $installDir -Force -ErrorAction SilentlyContinue | ForEach-Object {{
+        if ($_.FullName.ToLower() -ne $stagingExe.ToLower()) {{
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+}} else {{
+    # Non-dedicated folder (e.g. Desktop): remove only ServerPanel leftovers, never user files
+    $leftoverPatterns = @('ServerPanel*.exe', 'ServerPanel*.old', '_sp_updater.bat')
+    foreach ($pat in $leftoverPatterns) {{
+        Get-ChildItem -LiteralPath $installDir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {{
+            if ($_.FullName.ToLower() -ne $stagingExe.ToLower()) {{
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+            }}
+        }}
+    }}
+}}
+
+# 6. Place new ServerPanel.exe in target location
+$moved = $false
+for ($m = 0; $m -lt 10; $m++) {{
+    try {{
+        Move-Item -LiteralPath $stagingExe -Destination $targetExe -Force -ErrorAction Stop
+        $moved = $true
+        break
+    }} catch {{
+        Start-Sleep -Milliseconds 500
+    }}
+}}
+
+# 7. Launch updated ServerPanel.exe detached
+if ($moved -and (Test-Path -LiteralPath $targetExe)) {{
+    Start-Process -FilePath $targetExe -WorkingDirectory $installDir
+}}
+
+# 8. Delete this updater script from %TEMP%
+if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {{
+    Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+}}
+"""
+
+
 def launch_updater_and_replace(staging_exe: Path) -> None:
     """
-    Spawn a detached, silent .bat helper inside the application directory with cleaned environment
-    (no _PYI_* / _MEI* vars) that waits for this process to exit, replaces ServerPanel.exe in place
-    from staging_exe, removes staging_exe and itself, and relaunches ServerPanel.exe cleanly.
+    Copy/write the external updater script into %TEMP%, pass PID + install dir + staging exe,
+    strip all _PYI_* / _MEI* env vars, and launch detached so this process can exit immediately.
     """
     current_exe = Path(sys.executable).resolve()
-    exe_dir = current_exe.parent
-    bat_path = exe_dir / "_sp_updater.bat"
+    install_dir = current_exe.parent
+    pid = os.getpid()
 
-    bat_content = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        'for /f "delims==" %%V in (\'set _PYI_ 2^>nul\') do set "%%V="\r\n'
-        'for /f "delims==" %%V in (\'set _MEI 2^>nul\') do set "%%V="\r\n'
-        "timeout /t 2 /nobreak >nul\r\n"
-        "set RETRIES=0\r\n"
-        ":retry\r\n"
-        f'move /Y "{staging_exe}" "{current_exe}" >nul 2>&1\r\n'
-        "if %errorlevel% neq 0 (\r\n"
-        "  set /a RETRIES+=1\r\n"
-        "  if %RETRIES% lss 20 (\r\n"
-        "    timeout /t 1 /nobreak >nul\r\n"
-        "    goto retry\r\n"
-        "  )\r\n"
-        f'  del /F /Q "{staging_exe}" >nul 2>&1\r\n'
-        '  del /F /Q "%~f0" >nul 2>&1\r\n'
-        "  exit /b 1\r\n"
-        ")\r\n"
-        f'start "" /D "{exe_dir}" "{current_exe}"\r\n'
-        'del /F /Q "%~f0" >nul 2>&1\r\n'
+    ps1_path = Path(tempfile.gettempdir()) / f"serverpanel_updater_{pid}.ps1"
+    ps1_content = _build_updater_ps1(
+        pid=pid,
+        install_dir=install_dir,
+        target_exe=current_exe,
+        staging_exe=staging_exe.resolve(),
+        clean_install_dir=_is_dedicated_install_dir(install_dir),
     )
-    bat_path.write_text(bat_content, encoding="utf-8")
+    # UTF-8 with BOM so Windows PowerShell 5.1 handles Cyrillic paths accurately
+    ps1_path.write_bytes(b"\xef\xbb\xbf" + ps1_content.encode("utf-8"))
 
     creation_flags = CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(ps1_path),
+        ],
         env=_build_clean_env(),
         creationflags=creation_flags,
         close_fds=True,

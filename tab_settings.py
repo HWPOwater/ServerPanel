@@ -43,7 +43,7 @@ class SettingsTab(ctk.CTkFrame):
 
         ctk.CTkLabel(
             header,
-            text="Параметры роутера Keenetic, WireGuard и сервера Windows сохраняются в config.json.",
+            text=f"Параметры роутера Keenetic, WireGuard и сервера сохраняются в {self.config.config_path}.",
             font=FONTS["page_sub"],
             text_color=COLORS["text_secondary"],
         ).pack(anchor="w", pady=(2, 0))
