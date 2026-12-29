@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from config_manager import log_operation
+from personal_disk_manager import (
+    assert_personal_disk_guardrail,
+    is_personal_disk_path,
+)
 from windows_manager import (
     EmployeeInfo,
     WindowsSystemError,
@@ -65,8 +70,14 @@ def get_non_admin_employees() -> list[EmployeeInfo]:
     return non_admins
 
 
-def scan_yandex_folders(root_folder: str | Path) -> list[FolderNode]:
-    """Scan 1st-level and 2nd-level subdirectories inside Yandex.Disk root."""
+def scan_yandex_folders(
+    root_folder: str | Path,
+    exclude_personal_path: str | Path | None = None,
+) -> list[FolderNode]:
+    """
+    Scan 1st-level and 2nd-level subdirectories inside Yandex.Disk root.
+    Strictly hides `exclude_personal_path` (smark personal disk) if it lives inside root_folder.
+    """
     root = Path(root_folder)
     if not root.exists():
         raise WindowsSystemError(f"Папка Яндекс Диска не найдена: {root}")
@@ -79,7 +90,9 @@ def scan_yandex_folders(root_folder: str | Path) -> list[FolderNode]:
             [
                 p
                 for p in root.iterdir()
-                if p.is_dir() and not p.name.startswith(IGNORED_FOLDER_PREFIXES)
+                if p.is_dir()
+                and not p.name.startswith(IGNORED_FOLDER_PREFIXES)
+                and not is_personal_disk_path(p, exclude_personal_path)
             ],
             key=lambda p: p.name.lower(),
         )
@@ -95,7 +108,9 @@ def scan_yandex_folders(root_folder: str | Path) -> list[FolderNode]:
                 [
                     c
                     for c in l1.iterdir()
-                    if c.is_dir() and not c.name.startswith(IGNORED_FOLDER_PREFIXES)
+                    if c.is_dir()
+                    and not c.name.startswith(IGNORED_FOLDER_PREFIXES)
+                    and not is_personal_disk_path(c, exclude_personal_path)
                 ],
                 key=lambda p: p.name.lower(),
             )
@@ -323,14 +338,19 @@ def apply_folder_permission(
     level: str,
     folder_depth: int = 1,
     owner: str | None = None,
+    personal_disk_path: str | Path | None = None,
 ) -> None:
     """
     Apply NTFS permission (`none`, `read`, `full`) for `username` on `folder_path` via icacls.
+    - Enforces hardcoded guardrail against unauthorized changes on `personal_disk_path`.
     - Ensures inheritance from parent/root is disabled without wiping other employees' rights.
     - Guarantees SYSTEM (*S-1-5-18:(OI)(CI)F), Administrators (*S-1-5-32-544:(OI)(CI)F),
       and explicit owner (<owner>:(OI)(CI)F) for UAC compatibility.
     - Applies /remove:g, /grant:r (OI)(CI)RX, or /grant:r (OI)(CI)M.
     """
+    # Hardcoded Security Guardrail: block any non-Boss-X/Boss-Y access change on personal disk
+    assert_personal_disk_guardrail(folder_path, username, personal_disk_path)
+
     path_str = str(Path(folder_path))
     owner_name = resolve_yandex_owner(owner)
 
@@ -362,9 +382,11 @@ def apply_folder_permission(
             "/Q",
         ]
 
+    log_operation("icacls: " + " ".join(prep_args))
     prep = _run_hidden(prep_args, timeout=25.0)
     if prep.returncode != 0:
         msg = (prep.stderr or prep.stdout or "").strip()
+        log_operation(f"icacls prep failed: {msg}", level="ERROR")
         raise WindowsSystemError(
             f"Не удалось подготовить наследование для «{path_str}». {msg}".strip()
         )
@@ -379,9 +401,11 @@ def apply_folder_permission(
     else:
         raise WindowsSystemError(f"Неизвестный уровень доступа: {level}")
 
+    log_operation("icacls: " + " ".join(cmd))
     res = _run_hidden(cmd, timeout=25.0)
     if res.returncode != 0:
         msg = (res.stderr or res.stdout or "").strip()
+        log_operation(f"icacls user perm failed: {msg}", level="ERROR")
         raise WindowsSystemError(
             f"Ошибка icacls для «{path_str}» ({username}): {msg}".strip()
         )
@@ -641,13 +665,14 @@ def sync_user_shortcuts_folder(
 
 def sync_all_employees_shortcuts(
     root_folder: str | Path,
+    exclude_personal_path: str | Path | None = None,
     on_progress: Callable[[str, float], None] | None = None,
 ) -> list[str]:
     """Synchronize shortcut folders for all non-admin employees in one pass."""
     if on_progress:
         on_progress("Сканирование папок Яндекс Диска и списка сотрудников...", 0.05)
 
-    folders = scan_yandex_folders(root_folder)
+    folders = scan_yandex_folders(root_folder, exclude_personal_path=exclude_personal_path)
     employees = get_non_admin_employees()
     if not employees:
         return ["Нет локальных сотрудников (без прав администратора) для обновления ярлыков."]
@@ -672,6 +697,7 @@ def apply_user_permissions_batch(
     folders: list[FolderNode] | None = None,
     manage_shortcuts: bool = True,
     owner: str | None = None,
+    personal_disk_path: str | Path | None = None,
     on_progress: Callable[[str, float], None] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """
@@ -709,10 +735,15 @@ def apply_user_permissions_batch(
             level=target_level,
             folder_depth=node.level,
             owner=owner_name,
+            personal_disk_path=personal_disk_path,
         )
         logs.append(f"✓ {node.name} → {level_labels.get(target_level, target_level)}")
 
-    all_folders = folders if folders is not None else scan_yandex_folders(root_folder)
+    all_folders = (
+        folders
+        if folders is not None
+        else scan_yandex_folders(root_folder, exclude_personal_path=personal_disk_path)
+    )
     all_paths = [n.key for n in all_folders] + [c.key for n in all_folders for c in n.children]
     fresh_perms = read_user_permissions(username, all_paths)
 

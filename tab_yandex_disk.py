@@ -8,6 +8,11 @@ from typing import Callable
 import customtkinter as ctk
 
 from config_manager import ConfigManager
+from personal_disk_manager import (
+    PersonalDiskStatus,
+    inspect_personal_disk_status,
+    setup_personal_disk_all,
+)
 from ui_components import StatusPill, ToastManager, show_message_modal
 from ui_theme import COLORS, FONTS
 from windows_manager import EmployeeInfo
@@ -226,6 +231,83 @@ class YandexDiskTab(ctk.CTkFrame):
         )
         self.apply_btn.pack(side="left")
 
+        # Compact Personal Yandex Disk (Boss-X / Boss-Y) isolation card
+        self.personal_card = ctk.CTkFrame(
+            self,
+            fg_color=COLORS["bg_card"],
+            border_color=COLORS["indigo_text"],
+            border_width=1,
+            corner_radius=13,
+        )
+        self.personal_card.pack(fill="x", padx=28, pady=(0, 10))
+
+        pc_inner = ctk.CTkFrame(self.personal_card, fg_color="transparent")
+        pc_inner.pack(fill="x", padx=18, pady=11)
+
+        pc_top = ctk.CTkFrame(pc_inner, fg_color="transparent")
+        pc_top.pack(fill="x")
+
+        pc_title_col = ctk.CTkFrame(pc_top, fg_color="transparent")
+        pc_title_col.pack(side="left")
+
+        ctk.CTkLabel(
+            pc_title_col,
+            text="🔒 Личный Яндекс Диск (Boss-X / Boss-Y)",
+            font=FONTS["body_bold"],
+            text_color=COLORS["text_primary"],
+        ).pack(anchor="w")
+
+        self.personal_path_lbl = ctk.CTkLabel(
+            pc_title_col,
+            text=self._personal_disk_path(),
+            font=FONTS["mono"],
+            text_color=COLORS["text_muted"],
+        )
+        self.personal_path_lbl.pack(anchor="w")
+
+        self.personal_apply_btn = ctk.CTkButton(
+            pc_top,
+            text="🔒 Применить права и создать ярлыки",
+            width=265,
+            height=34,
+            corner_radius=9,
+            fg_color=COLORS["indigo_soft"],
+            hover_color=COLORS["accent"],
+            border_color=COLORS["indigo_text"],
+            border_width=1,
+            text_color=COLORS["indigo_text"],
+            font=FONTS["small_bold"],
+            command=self._apply_personal_disk,
+        )
+        self.personal_apply_btn.pack(side="right")
+
+        pc_pills = ctk.CTkFrame(pc_inner, fg_color="transparent")
+        pc_pills.pack(fill="x", pady=(8, 0))
+
+        self.pd_folder_pill = StatusPill(
+            pc_pills,
+            text="Папка: проверка...",
+            fg_color=COLORS["offline_soft"],
+            text_color=COLORS["offline_text"],
+        )
+        self.pd_folder_pill.pack(side="left", padx=(0, 8))
+
+        self.pd_acl_pill = StatusPill(
+            pc_pills,
+            text="Права: проверка...",
+            fg_color=COLORS["offline_soft"],
+            text_color=COLORS["offline_text"],
+        )
+        self.pd_acl_pill.pack(side="left", padx=(0, 8))
+
+        self.pd_lnk_pill = StatusPill(
+            pc_pills,
+            text="Ярлыки: проверка...",
+            fg_color=COLORS["offline_soft"],
+            text_color=COLORS["offline_text"],
+        )
+        self.pd_lnk_pill.pack(side="left")
+
         # Employee selector + Shortcut checkbox card
         toolbar = ctk.CTkFrame(
             self,
@@ -381,6 +463,9 @@ class YandexDiskTab(ctk.CTkFrame):
     def _root_path(self) -> str:
         return str(self.config.get("yandex_disk_folder") or r"C:\Yandex.Disk")
 
+    def _personal_disk_path(self) -> str:
+        return str(self.config.get("personal_disk_path") or r"C:\Yandex.Disk-Personal")
+
     def _owner_account(self) -> str:
         return resolve_yandex_owner(str(self.config.get("yandex_disk_owner") or ""))
 
@@ -388,6 +473,7 @@ class YandexDiskTab(ctk.CTkFrame):
         self.subtitle_lbl.configure(
             text=f"Управление правами доступа (NTFS) к папкам в {self._root_path()}"
         )
+        self.personal_path_lbl.configure(text=self._personal_disk_path())
         self.refresh_all()
 
     def _all_folder_nodes(self) -> list[FolderNode]:
@@ -406,6 +492,7 @@ class YandexDiskTab(ctk.CTkFrame):
         self.sync_one_btn.configure(state=state)
         self.sync_all_btn.configure(state=state)
         self.repair_owner_btn.configure(state=state)
+        self.personal_apply_btn.configure(state=state)
         if status_text is not None:
             self.status_lbl.configure(text=status_text)
 
@@ -415,19 +502,22 @@ class YandexDiskTab(ctk.CTkFrame):
             return
 
         root_dir = self._root_path()
+        personal_dir = self._personal_disk_path()
         self.subtitle_lbl.configure(
             text=f"Управление правами доступа (NTFS) к папкам в {root_dir}"
         )
+        self.personal_path_lbl.configure(text=personal_dir)
         self._set_busy(True, "Загрузка списка сотрудников и сканирование папок...")
         self.progress.set(0.2)
 
         def worker() -> None:
             try:
+                personal_status = inspect_personal_disk_status(personal_dir)
                 employees = get_non_admin_employees()
                 folders: list[FolderNode] = []
                 folder_err: str | None = None
                 try:
-                    folders = scan_yandex_folders(root_dir)
+                    folders = scan_yandex_folders(root_dir, exclude_personal_path=personal_dir)
                 except Exception as exc:
                     folder_err = str(exc)
 
@@ -447,10 +537,85 @@ class YandexDiskTab(ctk.CTkFrame):
 
                 self.after(
                     0,
-                    lambda: self._on_refresh_done(employees, chosen, folders, perms, folder_err),
+                    lambda: (
+                        self.update_personal_disk_status(personal_status),
+                        self._on_refresh_done(employees, chosen, folders, perms, folder_err),
+                    ),
                 )
             except Exception as exc:
                 self.after(0, lambda: self._on_refresh_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_personal_disk_status(self, st: PersonalDiskStatus) -> None:
+        """Update Personal Disk status pills in UI."""
+        self.personal_path_lbl.configure(text=st.path)
+        if st.folder_exists:
+            self.pd_folder_pill.configure_pill(
+                "● Папка создана", COLORS["success_soft"], COLORS["success_text"]
+            )
+        else:
+            self.pd_folder_pill.configure_pill(
+                "● Папка не создана", COLORS["warning_soft"], COLORS["warning_text"]
+            )
+
+        if st.acl_valid:
+            self.pd_acl_pill.configure_pill(
+                "● Права: только Boss-X / Boss-Y", COLORS["success_soft"], COLORS["success_text"]
+            )
+            self.personal_card.configure(border_color=COLORS["border"])
+        elif not st.folder_exists:
+            self.pd_acl_pill.configure_pill(
+                "● Права: не настроены", COLORS["offline_soft"], COLORS["offline_text"]
+            )
+            self.personal_card.configure(border_color=COLORS["border"])
+        else:
+            issues = []
+            if not st.boss_y_full:
+                issues.append("нет прав Boss-Y")
+            if st.unauthorized_principals:
+                issues.append("есть лишний доступ")
+            if not st.inheritance_disabled:
+                issues.append("включено наследование")
+            detail = ", ".join(issues) if issues else "требуется настройка"
+            self.pd_acl_pill.configure_pill(
+                f"⚠ Права: {detail}", COLORS["danger_soft"], COLORS["danger_text"]
+            )
+            self.personal_card.configure(border_color=COLORS["danger"])
+
+        ok_users = [u for u, v in st.shortcuts.items() if v == "ok"]
+        if st.shortcuts_ok:
+            self.pd_lnk_pill.configure_pill(
+                f"● Ярлыки: {', '.join(ok_users)}", COLORS["success_soft"], COLORS["success_text"]
+            )
+        else:
+            self.pd_lnk_pill.configure_pill(
+                "● Ярлыки: не все созданы", COLORS["offline_soft"], COLORS["offline_text"]
+            )
+
+    def _apply_personal_disk(self) -> None:
+        if self._busy:
+            return
+        personal_dir = self._personal_disk_path()
+        self._set_busy(True, f"Настройка личного Яндекс Диска ({personal_dir})...")
+        self.status_lbl.configure(text_color=COLORS["accent_text"])
+        self.progress.set(0.15)
+
+        def on_progress(text: str, frac: float) -> None:
+            self.after(0, lambda: (self.status_lbl.configure(text=text), self.progress.set(frac)))
+
+        def worker() -> None:
+            try:
+                logs, status = setup_personal_disk_all(personal_dir, on_progress=on_progress)
+                self.after(
+                    0,
+                    lambda: (
+                        self.update_personal_disk_status(status),
+                        self._on_shortcuts_done("Личный Яндекс Диск настроен (Boss-X / Boss-Y)", logs),
+                    ),
+                )
+            except Exception as exc:
+                self.after(0, lambda: self._on_apply_error(str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -638,6 +803,7 @@ class YandexDiskTab(ctk.CTkFrame):
 
         username = self._selected_user
         root_dir = self._root_path()
+        personal_dir = self._personal_disk_path()
         owner_name = self._owner_account()
         manage_shortcuts = bool(self.shortcuts_var.get())
 
@@ -663,6 +829,7 @@ class YandexDiskTab(ctk.CTkFrame):
                     folders=self._folders,
                     manage_shortcuts=manage_shortcuts,
                     owner=owner_name,
+                    personal_disk_path=personal_dir,
                     on_progress=on_progress,
                 )
                 self.after(0, lambda: self._on_apply_success(username, logs, fresh_perms))
@@ -730,7 +897,9 @@ class YandexDiskTab(ctk.CTkFrame):
 
         def worker() -> None:
             try:
-                folders = self._folders or scan_yandex_folders(root_dir)
+                folders = self._folders or scan_yandex_folders(
+                    root_dir, exclude_personal_path=self._personal_disk_path()
+                )
                 logs = sync_user_shortcuts_folder(username, folders)
                 self.after(0, lambda: self._on_shortcuts_done(f"Ярлыки обновлены — {username}", logs))
             except Exception as exc:
@@ -744,6 +913,7 @@ class YandexDiskTab(ctk.CTkFrame):
             return
 
         root_dir = self._root_path()
+        personal_dir = self._personal_disk_path()
         self._set_busy(True, "Обновление ярлыков для всех сотрудников...")
         self.status_lbl.configure(text_color=COLORS["accent_text"])
         self.progress.set(0.05)
@@ -759,7 +929,11 @@ class YandexDiskTab(ctk.CTkFrame):
 
         def worker() -> None:
             try:
-                logs = sync_all_employees_shortcuts(root_dir, on_progress=on_progress)
+                logs = sync_all_employees_shortcuts(
+                    root_dir,
+                    exclude_personal_path=personal_dir,
+                    on_progress=on_progress,
+                )
                 self.after(0, lambda: self._on_shortcuts_done("Ярлыки обновлены для всех сотрудников", logs))
             except Exception as exc:
                 self.after(0, lambda: self._on_apply_error(str(exc)))

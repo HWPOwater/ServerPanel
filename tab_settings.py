@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import subprocess
 import threading
 from typing import Callable
 
 import customtkinter as ctk
 
-from config_manager import ConfigManager
+from config_manager import ConfigManager, get_base_dir, get_resource_path
 from keenetic_api import KeeneticAPI
 from ui_components import StatusPill, ToastManager, show_message_modal
 from ui_theme import COLORS, FONTS
@@ -156,6 +157,88 @@ class SettingsTab(ctk.CTkFrame):
             col=1,
         )
 
+        # Card 3: Personal Yandex Disk (smark — Boss-X / Boss-Y)
+        pd_card = ctk.CTkFrame(
+            self.scroll,
+            fg_color=COLORS["bg_card"],
+            border_color=COLORS["border"],
+            border_width=1,
+            corner_radius=14,
+        )
+        pd_card.pack(fill="x", padx=6, pady=(0, 14))
+
+        ctk.CTkLabel(
+            pd_card,
+            text="Личный Яндекс Диск (smark — только Boss-X и Boss-Y)",
+            font=FONTS["section_title"],
+            text_color=COLORS["text_primary"],
+            anchor="w",
+        ).pack(fill="x", padx=22, pady=(18, 4))
+
+        ctk.CTkLabel(
+            pd_card,
+            text="Сценарий А: укажите уже синхронизируемую папку (например, общую папку из smark или из-под Boss-Y). "
+            "Сценарий Б: настройте фоновую синхронизацию через rclone кнопкой ниже.",
+            font=FONTS["small"],
+            text_color=COLORS["text_muted"],
+            wraplength=760,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", padx=22, pady=(0, 10))
+
+        grid3 = ctk.CTkFrame(pd_card, fg_color="transparent")
+        grid3.pack(fill="x", padx=22, pady=(0, 10))
+        grid3.grid_columnconfigure(0, weight=1, uniform="col")
+        grid3.grid_columnconfigure(1, weight=1, uniform="col")
+
+        self._add_field(
+            grid3,
+            "personal_disk_path",
+            "Путь к личному Яндекс Диску (personal_disk_path)",
+            r"C:\Yandex.Disk-Personal",
+            row=0,
+            col=0,
+        )
+
+        rclone_box = ctk.CTkFrame(grid3, fg_color="transparent")
+        rclone_box.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=7)
+
+        ctk.CTkLabel(
+            rclone_box,
+            text="Фоновая синхронизация (Сценарий Б)",
+            font=FONTS["small_bold"],
+            text_color=COLORS["text_secondary"],
+            anchor="w",
+        ).pack(fill="x", pady=(0, 5))
+
+        ctk.CTkButton(
+            rclone_box,
+            text="⚙ Настроить rclone (setup_smark_rclone.ps1)",
+            height=38,
+            corner_radius=10,
+            fg_color=COLORS["bg_elevated"],
+            hover_color=COLORS["bg_elevated_hover"],
+            border_color=COLORS["border_strong"],
+            border_width=1,
+            text_color=COLORS["text_primary"],
+            font=FONTS["small_bold"],
+            command=self._launch_rclone_wizard,
+        ).pack(fill="x")
+
+        self.pd_startup_check_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            pd_card,
+            text="Проверять целостность прав Boss-Y на личный Яндекс Диск при запуске программы",
+            variable=self.pd_startup_check_var,
+            font=FONTS["small"],
+            text_color=COLORS["text_primary"],
+            fg_color=COLORS["accent"],
+            hover_color=COLORS["accent_hover"],
+            border_color=COLORS["border_strong"],
+            checkbox_width=18,
+            checkbox_height=18,
+        ).pack(anchor="w", padx=22, pady=(4, 18))
+
         # Bottom action bar
         action_bar = ctk.CTkFrame(self, fg_color="transparent")
         action_bar.pack(fill="x", padx=28, pady=(4, 22))
@@ -291,9 +374,51 @@ class SettingsTab(ctk.CTkFrame):
             val = str(data.get(key, "") or "")
             if val:
                 entry.insert(0, val)
+        self.pd_startup_check_var.set(bool(data.get("personal_disk_check_on_startup", True)))
 
-    def _collect_values(self) -> dict[str, str]:
-        return {key: entry.get().strip() for key, entry in self.entries.items()}
+    def _collect_values(self) -> dict[str, object]:
+        result: dict[str, object] = {key: entry.get().strip() for key, entry in self.entries.items()}
+        result["personal_disk_check_on_startup"] = bool(self.pd_startup_check_var.get())
+        return result
+
+    def _launch_rclone_wizard(self) -> None:
+        """Launch setup_smark_rclone.ps1 in an interactive PowerShell window."""
+        candidates = [
+            get_base_dir() / "setup_smark_rclone.ps1",
+            get_resource_path("setup_smark_rclone.ps1"),
+        ]
+        script_path = next((p for p in candidates if p.is_file()), None)
+        if script_path is None:
+            show_message_modal(
+                self.winfo_toplevel(),
+                "Скрипт не найден",
+                "Файл setup_smark_rclone.ps1 не найден рядом с программой.",
+                "error",
+            )
+            return
+
+        target_dir = self.entries["personal_disk_path"].get().strip() or r"C:\Yandex.Disk-Personal"
+        try:
+            subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoExit",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-TargetPath",
+                    target_dir,
+                ]
+            )
+            self.toast.show("Открыт мастер настройки rclone для личного Яндекс Диска", "info")
+        except Exception as exc:
+            show_message_modal(
+                self.winfo_toplevel(),
+                "Ошибка запуска скрипта",
+                f"Не удалось запустить setup_smark_rclone.ps1:\n{exc}",
+                "error",
+            )
 
     def _save_settings(self) -> None:
         values = self._collect_values()

@@ -30,6 +30,7 @@ python -m PyInstaller ^
     --icon "assets\icon.ico" ^
     --version-file "version_info.txt" ^
     --add-data "assets;assets" ^
+    --add-data "setup_smark_rclone.ps1;." ^
     --collect-all customtkinter ^
     main.py
 

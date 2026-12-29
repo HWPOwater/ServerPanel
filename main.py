@@ -10,6 +10,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from config_manager import ConfigManager, get_resource_path
+from personal_disk_manager import inspect_personal_disk_status
 from tab_employees import EmployeesTab
 from tab_server import ServerTab
 from tab_settings import SettingsTab
@@ -249,6 +250,10 @@ class ServerPanelApp(ctk.CTk):
         self._available_release: ReleaseInfo | None = None
         self.after(1500, self._check_updates_async)
 
+        # Optional startup integrity check for Boss-Y access on Personal Yandex Disk
+        if self.config_manager.get("personal_disk_check_on_startup", True):
+            self.after(2200, self._check_personal_disk_integrity_async)
+
     def _build_sidebar(self) -> None:
         self.sidebar = ctk.CTkFrame(
             self,
@@ -431,6 +436,32 @@ class ServerPanelApp(ctk.CTk):
             )
 
         self.tabs[tab_key].tkraise()
+
+    def _check_personal_disk_integrity_async(self) -> None:
+        personal_dir = str(
+            self.config_manager.get("personal_disk_path") or r"C:\Yandex.Disk-Personal"
+        )
+
+        def worker() -> None:
+            try:
+                st = inspect_personal_disk_status(personal_dir)
+                if st.folder_exists and (not st.acl_valid or not st.boss_y_full):
+                    self.after(0, lambda: self._on_personal_disk_warning(st))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_personal_disk_warning(self, st) -> None:
+        yd_tab = self.tabs.get("yandex_disk")
+        if isinstance(yd_tab, YandexDiskTab):
+            yd_tab.update_personal_disk_status(st)
+        self.toast.show(
+            "⚠ Внимание: нарушены права на личный Яндекс Диск (Boss-Y / изоляция). "
+            "Откройте вкладку «Яндекс Диск» и нажмите «Применить права».",
+            "warning",
+            7000,
+        )
 
     def _check_updates_async(self) -> None:
         def worker() -> None:

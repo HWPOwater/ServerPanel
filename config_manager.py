@@ -2,11 +2,31 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import sys
 import threading
 from pathlib import Path
 from typing import Any
+
+_LOG_LOCK = threading.Lock()
+
+
+def get_log_path() -> Path:
+    """Return path to ServerPanel.log stored next to ServerPanel.exe."""
+    return get_base_dir() / "ServerPanel.log"
+
+
+def log_operation(message: str, level: str = "INFO") -> None:
+    """Append a timestamped UTF-8 entry to ServerPanel.log (thread-safe, never raises)."""
+    try:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] [{level}] {message}\n"
+        with _LOG_LOCK:
+            with get_log_path().open("a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        pass
 
 
 def get_base_dir() -> Path:
@@ -35,6 +55,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "shared_folder": r"C:\Shared",
     "yandex_disk_folder": r"C:\Yandex.Disk",
     "yandex_disk_owner": "Boss-X",
+    "personal_disk_path": r"C:\Yandex.Disk-Personal",
+    "personal_disk_check_on_startup": True,
 }
 
 
