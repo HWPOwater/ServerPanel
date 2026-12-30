@@ -323,3 +323,93 @@ def show_confirm_modal(
         font=FONTS["body"],
         command=modal.destroy,
     ).pack(side="right")
+
+
+def show_export_done_modal(
+    parent,
+    title: str,
+    message: str,
+    on_open_folder: Callable[[], None],
+    kind: str = "success",
+) -> None:
+    """Show a dark completion modal with an 'Открыть папку' button."""
+    accent = COLORS["warning"] if kind == "warning" else COLORS["success"]
+    soft_bg = COLORS["warning_soft"] if kind == "warning" else COLORS["success_soft"]
+    symbol = "!" if kind == "warning" else "✓"
+
+    line_count = max(3, message.count("\n") + 1 + len(message) // 52)
+    height = min(440, max(230, 155 + line_count * 22))
+    modal = BaseModal(parent, title=title, width=500, height=height)
+
+    card = ctk.CTkFrame(
+        modal,
+        fg_color=COLORS["bg_card"],
+        border_color=COLORS["border"],
+        border_width=1,
+        corner_radius=14,
+    )
+    card.pack(fill="both", expand=True, padx=18, pady=18)
+
+    header = ctk.CTkFrame(card, fg_color="transparent")
+    header.pack(fill="x", padx=20, pady=(18, 10))
+
+    ctk.CTkLabel(
+        header,
+        text=symbol,
+        width=32,
+        height=32,
+        corner_radius=16,
+        fg_color=soft_bg,
+        text_color=accent,
+        font=(FONTS["section_title"][0], 15, "bold"),
+    ).pack(side="left", padx=(0, 12))
+
+    ctk.CTkLabel(
+        header,
+        text=title,
+        font=FONTS["section_title"],
+        text_color=COLORS["text_primary"],
+    ).pack(side="left")
+
+    ctk.CTkLabel(
+        card,
+        text=message,
+        font=FONTS["body"],
+        text_color=COLORS["text_secondary"],
+        wraplength=420,
+        justify="left",
+        anchor="w",
+    ).pack(fill="both", expand=True, padx=20, pady=(0, 14))
+
+    btn_row = ctk.CTkFrame(card, fg_color="transparent")
+    btn_row.pack(fill="x", padx=20, pady=(0, 18))
+
+    def _open() -> None:
+        modal.destroy()
+        on_open_folder()
+
+    ctk.CTkButton(
+        btn_row,
+        text="📁 Открыть папку",
+        width=160,
+        height=36,
+        corner_radius=10,
+        fg_color=COLORS["accent"],
+        hover_color=COLORS["accent_hover"],
+        text_color="#FFFFFF",
+        font=FONTS["body_bold"],
+        command=_open,
+    ).pack(side="right", padx=(10, 0))
+
+    ctk.CTkButton(
+        btn_row,
+        text="Закрыть",
+        width=100,
+        height=36,
+        corner_radius=10,
+        fg_color=COLORS["bg_elevated"],
+        hover_color=COLORS["bg_elevated_hover"],
+        text_color=COLORS["text_primary"],
+        font=FONTS["body"],
+        command=modal.destroy,
+    ).pack(side="right")

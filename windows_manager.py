@@ -330,12 +330,12 @@ def create_employee_user(
     username: str,
     password: str,
     is_admin_role: bool,
-    shared_folder: str,
+    shared_folder: str = "",
 ) -> list[str]:
     """
-    Create local Windows user, add to Remote Desktop Users (and Administrators if admin),
-    and grant Modify permissions on shared_folder via icacls.
-    Returns list of non-fatal warning strings (if any).
+    Create local Windows user (Default-Deny: no automatic access to data folders/drives;
+    all folder access is granted explicitly via the whitelist or cloned from another employee).
+    Adds user to Remote Desktop Users (and Administrators if admin role).
     """
     warnings: list[str] = []
 
@@ -369,35 +369,6 @@ Add-LocalGroupMember -Group $rdpGroup -Member $userName
 {admin_block}
 """
     _run_powershell(script, timeout=30.0)
-
-    # Grant Modify rights on shared folder via icacls
-    shared_path = Path(shared_folder)
-    if shared_folder.strip():
-        if not shared_path.exists():
-            try:
-                shared_path.mkdir(parents=True, exist_ok=True)
-            except Exception:
-                warnings.append(
-                    f"Общая папка {shared_folder} не найдена — права icacls не назначены."
-                )
-                return warnings
-
-        proc = _run_hidden(
-            [
-                "icacls",
-                str(shared_path),
-                "/grant",
-                f"{username}:(OI)(CI)M",
-                "/T",
-                "/C",
-            ],
-            timeout=30.0,
-        )
-        if proc.returncode != 0:
-            warnings.append(
-                f"Пользователь создан, но не удалось выдать права на {shared_folder}."
-            )
-
     return warnings
 
 

@@ -349,40 +349,30 @@ class YandexDiskTab(ctk.CTkFrame):
         )
         self.user_menu.pack(side="left")
 
-        sc_btns = ctk.CTkFrame(top_tb, fg_color="transparent")
-        sc_btns.pack(side="right")
-
-        self.sync_one_btn = ctk.CTkButton(
-            sc_btns,
-            text="🔗 Обновить ярлыки",
-            width=155,
+        # Consolidated service menu ("Дополнительно") instead of 3 separate clutter buttons
+        self.extra_menu = ctk.CTkOptionMenu(
+            top_tb,
+            values=[
+                "⚙ Дополнительно",
+                "🔗 Обновить ярлыки сотрудника",
+                "🔗 Обновить ярлыки всем",
+                "🔧 Починить права владельца",
+            ],
+            width=195,
             height=34,
             corner_radius=9,
             fg_color=COLORS["bg_elevated"],
-            hover_color=COLORS["bg_elevated_hover"],
-            border_color=COLORS["border"],
-            border_width=1,
+            button_color=COLORS["bg_elevated_hover"],
+            button_hover_color=COLORS["border_strong"],
+            dropdown_fg_color=COLORS["bg_card"],
+            dropdown_hover_color=COLORS["bg_card_hover"],
+            dropdown_text_color=COLORS["text_primary"],
             text_color=COLORS["text_primary"],
             font=FONTS["small_bold"],
-            command=self._sync_selected_shortcuts,
+            command=self._handle_extra_action,
         )
-        self.sync_one_btn.pack(side="left", padx=(0, 8))
-
-        self.sync_all_btn = ctk.CTkButton(
-            sc_btns,
-            text="🔗 Обновить ярлыки всем",
-            width=185,
-            height=34,
-            corner_radius=9,
-            fg_color=COLORS["bg_elevated"],
-            hover_color=COLORS["bg_elevated_hover"],
-            border_color=COLORS["border"],
-            border_width=1,
-            text_color=COLORS["text_primary"],
-            font=FONTS["small_bold"],
-            command=self._sync_all_shortcuts,
-        )
-        self.sync_all_btn.pack(side="left")
+        self.extra_menu.set("⚙ Дополнительно")
+        self.extra_menu.pack(side="right")
 
         bottom_tb = ctk.CTkFrame(tb_inner, fg_color="transparent")
         bottom_tb.pack(fill="x", pady=(10, 0))
@@ -400,22 +390,6 @@ class YandexDiskTab(ctk.CTkFrame):
             checkbox_width=18,
             checkbox_height=18,
         ).pack(side="left")
-
-        self.repair_owner_btn = ctk.CTkButton(
-            bottom_tb,
-            text="🔧 Починить права владельца",
-            width=215,
-            height=30,
-            corner_radius=8,
-            fg_color=COLORS["warning_soft"],
-            hover_color=COLORS["warning"],
-            border_color=COLORS["warning"],
-            border_width=1,
-            text_color=COLORS["warning_text"],
-            font=FONTS["small_bold"],
-            command=self._repair_owner_rights,
-        )
-        self.repair_owner_btn.pack(side="right")
 
         # Scrollable folder list
         self.scroll = ctk.CTkScrollableFrame(
@@ -489,12 +463,19 @@ class YandexDiskTab(ctk.CTkFrame):
         self.refresh_btn.configure(state=state)
         self.apply_btn.configure(state=state)
         self.user_menu.configure(state=state)
-        self.sync_one_btn.configure(state=state)
-        self.sync_all_btn.configure(state=state)
-        self.repair_owner_btn.configure(state=state)
+        self.extra_menu.configure(state=state)
         self.personal_apply_btn.configure(state=state)
         if status_text is not None:
             self.status_lbl.configure(text=status_text)
+
+    def _handle_extra_action(self, choice: str) -> None:
+        self.extra_menu.set("⚙ Дополнительно")
+        if choice == "🔗 Обновить ярлыки сотрудника":
+            self._sync_selected_shortcuts()
+        elif choice == "🔗 Обновить ярлыки всем":
+            self._sync_all_shortcuts()
+        elif choice == "🔧 Починить права владельца":
+            self._repair_owner_rights()
 
     def refresh_all(self) -> None:
         """Reload non-admin employees, scan Yandex.Disk folders, and read NTFS ACLs."""
