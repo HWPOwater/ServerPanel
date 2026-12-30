@@ -1254,7 +1254,7 @@ class EmployeeCard(ctk.CTkFrame):
         ctk.CTkButton(
             rdp_group,
             text="👁 Подсмотреть",
-            width=118,
+            width=110,
             height=btn_h,
             corner_radius=9,
             state=online_state,
@@ -1263,12 +1263,12 @@ class EmployeeCard(ctk.CTkFrame):
             text_color=COLORS["text_primary"] if emp.is_online else COLORS["text_muted"],
             font=FONTS["small_bold"],
             command=lambda: on_view(emp),
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
 
         ctk.CTkButton(
             rdp_group,
             text="🖱 Помочь",
-            width=96,
+            width=88,
             height=btn_h,
             corner_radius=9,
             state=online_state,
@@ -1284,7 +1284,7 @@ class EmployeeCard(ctk.CTkFrame):
             ctk.CTkButton(
                 main_group,
                 text="📂 Настроить доступы",
-                width=165,
+                width=154,
                 height=btn_h,
                 corner_radius=9,
                 fg_color=COLORS["indigo_soft"],
@@ -1294,13 +1294,13 @@ class EmployeeCard(ctk.CTkFrame):
                 text_color=COLORS["indigo_text"],
                 font=FONTS["small_bold"],
                 command=lambda: on_access(emp),
-            ).pack(side="left", padx=(0, 6))
+            ).pack(side="left", padx=(0, 5))
 
         # Primary action 2: Выгрузить доступы (WG + RDP)
         ctk.CTkButton(
             main_group,
             text="📤 Выгрузить доступы",
-            width=162,
+            width=154,
             height=btn_h,
             corner_radius=9,
             fg_color=COLORS["bg_elevated"],
@@ -1310,7 +1310,7 @@ class EmployeeCard(ctk.CTkFrame):
             text_color=COLORS["text_primary"],
             font=FONTS["small_bold"],
             command=lambda: on_export(emp),
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
 
         # Compact "Ещё" dropdown menu (Password, Block/Unblock, Kick, Open folder)
         more_items = ["⋯ Ещё", "🔑 Сменить пароль", "📁 Открыть папку"]
@@ -1322,7 +1322,7 @@ class EmployeeCard(ctk.CTkFrame):
         more_menu = ctk.CTkOptionMenu(
             main_group,
             values=more_items,
-            width=102,
+            width=92,
             height=btn_h,
             corner_radius=9,
             fg_color=COLORS["bg_elevated"],
@@ -1384,14 +1384,30 @@ class EmployeesTab(ctk.CTkFrame):
         )
         self.summary_lbl.pack(anchor="w", pady=(2, 0))
 
-        # Header action bar: + Создать сотрудника | Выгрузить все доступы | Защита сервера | ↻
+        # Header top-right: Refresh + Create Employee
         controls = ctk.CTkFrame(header, fg_color="transparent")
         controls.pack(side="right", anchor="center")
+
+        self.refresh_btn = ctk.CTkButton(
+            controls,
+            text="↻ Обновить",
+            width=112,
+            height=38,
+            corner_radius=10,
+            fg_color=COLORS["bg_elevated"],
+            hover_color=COLORS["bg_elevated_hover"],
+            border_color=COLORS["border"],
+            border_width=1,
+            text_color=COLORS["text_primary"],
+            font=FONTS["small_bold"],
+            command=self.refresh_users,
+        )
+        self.refresh_btn.pack(side="left", padx=(0, 8))
 
         self.add_btn = ctk.CTkButton(
             controls,
             text="+ Создать сотрудника",
-            width=182,
+            width=185,
             height=38,
             corner_radius=10,
             fg_color=COLORS["accent"],
@@ -1400,64 +1416,16 @@ class EmployeesTab(ctk.CTkFrame):
             font=FONTS["small_bold"],
             command=self._open_add_modal,
         )
-        self.add_btn.pack(side="left", padx=(0, 8))
+        self.add_btn.pack(side="left")
 
-        self.export_all_btn = ctk.CTkButton(
-            controls,
-            text="📤 Выгрузить все доступы",
-            width=190,
-            height=38,
-            corner_radius=10,
-            fg_color=COLORS["bg_elevated"],
-            hover_color=COLORS["bg_elevated_hover"],
-            border_color=COLORS["border_strong"],
-            border_width=1,
-            text_color=COLORS["text_primary"],
-            font=FONTS["small_bold"],
-            command=self._export_all_accesses,
-        )
-        self.export_all_btn.pack(side="left", padx=(0, 8))
-
-        self.isolate_btn = ctk.CTkButton(
-            controls,
-            text="🛡 Защита сервера",
-            width=148,
-            height=38,
-            corner_radius=10,
-            fg_color=COLORS["warning_soft"],
-            hover_color=COLORS["warning"],
-            border_color=COLORS["warning"],
-            border_width=1,
-            text_color=COLORS["warning_text"],
-            font=FONTS["small_bold"],
-            command=self._confirm_base_isolation,
-        )
-        self.isolate_btn.pack(side="left", padx=(0, 8))
-
-        self.refresh_btn = ctk.CTkButton(
-            controls,
-            text="↻",
-            width=38,
-            height=38,
-            corner_radius=10,
-            fg_color=COLORS["bg_elevated"],
-            hover_color=COLORS["bg_elevated_hover"],
-            border_color=COLORS["border"],
-            border_width=1,
-            text_color=COLORS["text_primary"],
-            font=FONTS["section_title"],
-            command=self.refresh_users,
-        )
-        self.refresh_btn.pack(side="left")
-
-        # Subtle search / filter bar
+        # Second bar: Search (left) | Export All + Base Server Isolation (right)
         filter_bar = ctk.CTkFrame(self, fg_color="transparent")
         filter_bar.pack(fill="x", padx=28, pady=(0, 10))
 
         self.search_entry = ctk.CTkEntry(
             filter_bar,
             placeholder_text="Поиск по логину...",
-            width=280,
+            width=240,
             height=34,
             corner_radius=9,
             fg_color=COLORS["bg_card"],
@@ -1467,6 +1435,38 @@ class EmployeesTab(ctk.CTkFrame):
         )
         self.search_entry.pack(side="left")
         self.search_entry.bind("<KeyRelease>", lambda _e: self._render_cards())
+
+        self.isolate_btn = ctk.CTkButton(
+            filter_bar,
+            text="🛡 Защита сервера",
+            width=155,
+            height=34,
+            corner_radius=9,
+            fg_color=COLORS["warning_soft"],
+            hover_color=COLORS["warning"],
+            border_color=COLORS["warning"],
+            border_width=1,
+            text_color=COLORS["warning_text"],
+            font=FONTS["small_bold"],
+            command=self._confirm_base_isolation,
+        )
+        self.isolate_btn.pack(side="right")
+
+        self.export_all_btn = ctk.CTkButton(
+            filter_bar,
+            text="📤 Выгрузить все доступы",
+            width=192,
+            height=34,
+            corner_radius=9,
+            fg_color=COLORS["bg_elevated"],
+            hover_color=COLORS["bg_elevated_hover"],
+            border_color=COLORS["border_strong"],
+            border_width=1,
+            text_color=COLORS["text_primary"],
+            font=FONTS["small_bold"],
+            command=self._export_all_accesses,
+        )
+        self.export_all_btn.pack(side="right", padx=(0, 8))
 
         # Scrollable cards list
         self.scroll = ctk.CTkScrollableFrame(
